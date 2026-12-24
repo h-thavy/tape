@@ -1,0 +1,166 @@
+namespace tape_engine
+
+pub const GAP_MARK: str = "Couldn't be transcribed:"
+
+pub fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Seconds -> "MM:SS", or "H:MM:SS" from the first hour on (matches TapeCore.Transcript.stamp).
+pub fn stamp(seconds: f64) -> str {
+    let total: u64 = if seconds > 0.0 { seconds.to_u64() } else { 0 }
+    if total >= 3600 {
+        let h = total / 3600
+        let m = pad2((total % 3600) / 60)
+        let s = pad2(total % 60)
+        "$h:$m:$s"
+    } else {
+        let m = pad2(total / 60)
+        let s = pad2(total % 60)
+        "$m:$s"
+    }
+}
+
+/// "1:02:03" or "02:03" -> seconds (matches TapeCore.Transcript.seconds).
+pub fn parse_stamp_seconds(s: str) -> Option<f64> {
+    let parts = s.split(":")
+    if parts.len() != 2 && parts.len() != 3 {
+        return .None
+    }
+    let total: f64 = 0.0
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() || p.len() > 3 {
+            return .None
+        }
+        let n_opt: Option<u64> = try { std.num.parse_u64(p)? }
+        let .Some(n) = n_opt else { return .None }
+        if i > 0 && (p.len() != 2 || n >= 60) {
+            return .None
+        }
+        total = total * 60.0 + n.to_f64()
+    }
+    .Some(total)
+}
+
+priv fn is_lead_junk(b: u8) -> bool {
+    b == 32 || b == 9 || b == 42 || b == 45
+}
+
+/// Strips optional leading whitespace/bullets/bold markers and parses a leading `[MM:SS]` or `(MM:SS)` stamp.
+/// Returns `(stamp_text, rest_after_stamp)` if the line is a timed transcript line.
+priv fn parse_timed_line(line: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < line.len() && is_lead_junk(line.byte(i)) {
+        i += 1
+    }
+    if i >= line.len() {
+        return .None
+    }
+    let open = line.byte(i)
+    let close: u8 = if open == 91 {
+        93
+    } else if open == 40 {
+        41
+    } else {
+        return .None
+    }
+    let start = i + 1
+    let end = start
+    while end < line.len() && line.byte(end) != close {
+        end += 1
+    }
+    if end >= line.len() {
+        return .None
+    }
+    let inner = line[start..end].clone()
+    if parse_stamp_seconds(inner).is_none() {
+        return .None
+    }
+    let after = end + 1
+    while after < line.len() && line.byte(after) == 42 {
+        after += 1
+    }
+    while after < line.len() && (line.byte(after) == 32 || line.byte(after) == 9) {
+        after += 1
+    }
+    let rest = line[after..line.len()].trim()
+    // Strip leading **Speaker 1:** markdown bold if present.
+    if rest.starts_with("**") {
+        let close_bold = try { rest.find_from("**", 2)? }
+        if close_bold is .Ok(cb) {
+            let bold_inner = rest[2..cb].clone()
+            let tail = rest[cb + 2..rest.len()].clone()
+            rest = "$bold_inner$tail"
+        }
+    }
+    .Some((inner, rest))
+}
+
+/// Keeps only timed transcript lines from a part, dropping model preambles and commentary
+/// (matches TapeCore.Transcript.cleanedPart).
+pub fn clean_part(raw: str) -> str {
+    let lines = raw.lines()
+    let kept: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if parse_timed_line(line) is .Some((st, rest)) {
+            kept.push("[$st] $rest")
+        }
+    }
+    std.text.join(kept, "\n\n")
+}
+
+/// Shifts every leading `[MM:SS]` / `[H:MM:SS]` timestamp by `offset` seconds onto the full recording's clock
+/// (matches TapeCore.Transcript.shifted).
+pub fn shift_timestamps(text: str, offset: f64) -> str {
+    if offset <= 0.0 {
+        return text.clone()
+    }
+    let lines = text.lines()
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() {
+            out.push("")
+            continue
+        }
+        let shifted = if line.trim().starts_with("[") {
+            let br = try { line.find("[")? }
+            let cl = try { line.find("]")? }
+            match (br, cl) {
+                (.Ok(b), .Ok(c)) if c > b + 1 => {
+                    let inner = line[b + 1..c].clone()
+                    match parse_stamp_seconds(inner) {
+                        .Some(secs) => {
+                            let lead = line[0..b].clone()
+                            let tail = line[c + 1..line.len()].clone()
+                            let new_st = stamp(secs + offset)
+                            "$lead[$new_st]$tail"
+                        }
+                        .None => line
+                    }
+                }
+                _ => line
+            }
+        } else {
+            line
+        }
+        out.push(move shifted)
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn has_real_transcript(text: str) -> bool {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() && !t.contains(GAP_MARK) {
+            return true
+        }
+    }
+    false
+}

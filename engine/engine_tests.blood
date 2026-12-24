@@ -1,0 +1,139 @@
+namespace tape_engine
+
+test "transcript stamp, parse_stamp_seconds, clean_part, and shift_timestamps match TapeCore" {
+    assert stamp(0.0) == "00:00"
+    assert stamp(65.4) == "01:05"
+    assert stamp(3723.0) == "1:02:03"
+    assert parse_stamp_seconds("01:05") == .Some(65.0)
+    assert parse_stamp_seconds("1:02:03") == .Some(3723.0)
+    assert parse_stamp_seconds("bad") == .None
+
+    let raw = "Here is the transcript:\n**[00:05]** **Speaker 1:** សួស្តី\n- (01:12) Speaker 2: Hello\nSome stray note"
+    let cleaned = clean_part(raw)
+    assert cleaned == "[00:05] Speaker 1: សួស្តី\n\n[01:12] Speaker 2: Hello"
+
+    let shifted = shift_timestamps(cleaned, 180.0)
+    assert shifted == "[03:05] Speaker 1: សួស្តី\n\n[04:12] Speaker 2: Hello"
+    assert has_real_transcript(shifted)
+    assert !has_real_transcript("[00:00] [Couldn't be transcribed: 00:00–00:45]")
+}
+
+test "zero-copy PCM WAV base64 matches sliced WAV base64 byte-for-byte" {
+    let info = PcmWavInfo {
+        sample_rate: 16000,
+        channels: 1,
+        bits_per_sample: 16,
+        byte_rate: 32000,
+        block_align: 2,
+        data_offset: 0,
+        data_len: 1000,
+    }
+    let pcm = Vec.with_capacity<u8>(1000)
+    for i in 0..1000 {
+        pcm.push((i % 251).to_u8())
+    }
+    let wav = slice_pcm_wav(pcm, info, 0, 1000)
+    match parse_pcm_wav_header(wav) {
+        .Some(h) => {
+            let sliced = slice_pcm_wav(wav, h, 200, 600)
+            let expected = build_stt_payload_bytes(sliced, "audio/wav", "Transcribe", "off", DEFAULT_GEMINI_MODEL)
+            let zero_copy = build_pcm_slice_payload_bytes(wav, h, 200, 600, "Transcribe", "off", DEFAULT_GEMINI_MODEL)
+            assert zero_copy == expected
+        }
+        .None => assert false
+    }
+}
+
+test "find_silence_split locates quiet gap" {
+    let info = PcmWavInfo {
+        sample_rate: 16000,
+        channels: 1,
+        bits_per_sample: 16,
+        byte_rate: 32000,
+        block_align: 2,
+        data_offset: 0,
+        data_len: 64000,
+    }
+    let pcm = Vec.with_capacity<u8>(64000)
+    for i in 0..64000 {
+        if i >= 28800 && i < 32000 {
+            pcm.push(0)
+        } else {
+            pcm.push(if i % 2 == 1 { 40 } else { 0 })
+        }
+    }
+    let wav = slice_pcm_wav(pcm, info, 0, 64000)
+    match parse_pcm_wav_header(wav) {
+        .Some(h) => {
+            let split = find_silence_split(wav, h, 35000, 10000)
+            assert split >= 28800 && split <= 32000
+        }
+        .None => assert false
+    }
+}
+
+test "gemini_summarize works via http.Client.Stub" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1beta/models/gemini-4-helium:generateContent",
+            200,
+            r##"{"candidates":[{"content":{"parts":[{"text":"# \"Weekly\" — Meeting Recap\n\n## សង្ខេប\n- សង្ខេបខ្លី\n\n[topic times] 1=00:05"}]}}]}"##,
+        )
+        let out = gemini_summarize("test-key", "gemini-4-helium", "sys", "req")?
+        assert out.contains("## សង្ខេប")
+        assert out.contains("[topic times] 1=00:05")
+    }
+}
+
+test "claude_summarize handles SSE text blocks and fallback reset via http.Client.Stub" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let sse = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"declined\"}}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"fallback\",\"model\":\"claude-sonnet\"}}\n\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"# Final Recap\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+        http.ClientStubCtrl.on_post("/v1/messages", 200, sse)
+        let out = claude_summarize("sk-test", "claude-opus-5-5", "sys", "req")?
+        assert out == "# Final Recap"
+    }
+}
+
+test "transcribe_recording uses parallel execute_all and shifts chunk timestamps" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        // 2-second WAV with chunk_seconds=0.8 -> 2 chunks run via execute_all
+        let info = PcmWavInfo {
+            sample_rate: 16000,
+            channels: 1,
+            bits_per_sample: 16,
+            byte_rate: 32000,
+            block_align: 2,
+            data_offset: 0,
+            data_len: 64000,
+        }
+        let pcm = Vec.with_capacity<u8>(64000)
+        for _ in 0..64000 {
+            pcm.push(0)
+        }
+        let wav = slice_pcm_wav(pcm, info, 0, 64000)
+        std.sys.Fs.write("/test.wav", wav)?
+        http.ClientStubCtrl.on_post(
+            "/v1beta/models/gemini-4-helium:generateContent",
+            200,
+            r#"{"candidates":[{"content":{"parts":[{"text":"[00:00] Speaker 1: សួស្តី"}]}}]}"#,
+        )
+        let out = transcribe_recording(
+            "test-key",
+            "/test.wav",
+            "Transcribe",
+            "gemini-4-helium",
+            "gemini-3.5-flash",
+            "off",
+            0.8,
+            "/tmp",
+            "ffmpeg",
+        )?
+        assert out.contains("[00:00] Speaker 1: សួស្តី")
+    }
+}

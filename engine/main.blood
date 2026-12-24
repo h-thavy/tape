@@ -1,0 +1,220 @@
+namespace tape_engine
+
+pub const VERSION: str = "0.1.0"
+
+priv fn usage_text() -> str {
+    "tape-engine $VERSION — Blood-powered transcribe & summary engine for Tape\n\nUsage:\n  tape-engine transcribe --audio <path> --prompt-file <path> --output <path>\n                         [--model gemini-4-helium] [--fallback-model gemini-3.5-flash]\n                         [--thinking-level off] [--chunk-seconds 180]\n  tape-engine summarize  --system-file <path> --request-file <path> --output <path>\n                         [--provider gemini|anthropic] [--model <model>]\n  tape-engine --version\n  tape-engine --help\n\nCredentials are read from environment variables (GEMINI_API_KEY, ANTHROPIC_API_KEY), never CLI flags.\n"
+}
+
+priv fn flag_value(args: Vec<str>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn resolve_ffmpeg() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("FFMPEG") is .Some(v) {
+        if !v.trim().is_empty() {
+            return v.trim()
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let local_ff = std.path.join(home, ".local/bin/ffmpeg")
+            if std.sys.Fs.exists(local_ff) ?? false {
+                return local_ff
+            }
+        }
+    }
+    "ffmpeg"
+}
+
+priv fn write_output(path: str, content: str) needs { std.sys.Fs } fails { EngineError } {
+    let wr = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(content))? }
+    if wr is .Err(_) {
+        fail EngineError { message: "could not write output file: $path", retryable: false }
+    }
+}
+
+priv fn run_cli() -> u8 needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        let wr = try { std.sys.Stdio.write_out(std.bytes.of_str(usage_text()))? }
+        return match wr { .Ok(_) => 0, .Err(_) => 1 }
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        let wr = try { std.sys.Stdio.write_out(std.bytes.of_str("tape-engine $VERSION\n"))? }
+        return match wr { .Ok(_) => 0, .Err(_) => 1 }
+    }
+
+    let cmd = args[0].clone()
+    if cmd == "transcribe" {
+        let .Some(audio_path) = flag_value(args, "--audio") else {
+            std.sys.Stdio.eprintln("missing required flag: --audio")
+            return 2
+        }
+        let .Some(prompt_path) = flag_value(args, "--prompt-file") else {
+            std.sys.Stdio.eprintln("missing required flag: --prompt-file")
+            return 2
+        }
+        let .Some(output_path) = flag_value(args, "--output") else {
+            std.sys.Stdio.eprintln("missing required flag: --output")
+            return 2
+        }
+        let key = (std.sys.Env.var("GEMINI_API_KEY") ?? "").trim()
+        if key.is_empty() {
+            std.sys.Stdio.eprintln("GEMINI_API_KEY is not set")
+            return 78
+        }
+        let prompt = try { std.sys.Fs.read_text(prompt_path)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("could not read prompt file")
+                return 1
+            }
+        }
+        let model = flag_value(args, "--model") ?? DEFAULT_GEMINI_MODEL
+        let fallback_model = flag_value(args, "--fallback-model") ?? DEFAULT_FALLBACK_MODEL
+        let thinking_level = flag_value(args, "--thinking-level") ?? DEFAULT_THINKING_LEVEL
+        let chunk_secs = match flag_value(args, "--chunk-seconds") {
+            .Some(v) => {
+                let parsed = std.num.parse_f64(v.trim()) ?? DEFAULT_CHUNK_SECONDS
+                if parsed >= 30.0 && parsed <= 600.0 { parsed } else { DEFAULT_CHUNK_SECONDS }
+            }
+            .None => DEFAULT_CHUNK_SECONDS
+        }
+        let dns_res = try { http.HostLookup.prewarm(["generativelanguage.googleapis.com"])? }
+        if dns_res is .Err(_) {
+            emit_progress("Preparing the audio…")
+        }
+        let ffmpeg = resolve_ffmpeg()
+        let temp_base = std.sys.temp_dir()
+        let res = try {
+            let text = transcribe_recording(
+                key,
+                audio_path,
+                prompt,
+                model,
+                fallback_model,
+                thinking_level,
+                chunk_secs,
+                temp_base,
+                ffmpeg,
+            )?
+            write_output(output_path, text)?
+        }
+        return match res {
+            .Ok(_) => 0
+            .Err(err) => {
+                std.sys.Stdio.eprintln(scrub(err.message, key))
+                1
+            }
+        }
+    }
+
+    if cmd == "summarize" {
+        let .Some(system_path) = flag_value(args, "--system-file") else {
+            std.sys.Stdio.eprintln("missing required flag: --system-file")
+            return 2
+        }
+        let .Some(request_path) = flag_value(args, "--request-file") else {
+            std.sys.Stdio.eprintln("missing required flag: --request-file")
+            return 2
+        }
+        let .Some(output_path) = flag_value(args, "--output") else {
+            std.sys.Stdio.eprintln("missing required flag: --output")
+            return 2
+        }
+        let provider = ascii_lower(flag_value(args, "--provider") ?? "gemini")
+        let system_prompt = try { std.sys.Fs.read_text(system_path)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("could not read system prompt file")
+                return 1
+            }
+        }
+        let request_text = try { std.sys.Fs.read_text(request_path)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("could not read request file")
+                return 1
+            }
+        }
+
+        if provider == "anthropic" || provider == "claude" {
+            let key = (std.sys.Env.var("ANTHROPIC_API_KEY") ?? "").trim()
+            if key.is_empty() {
+                std.sys.Stdio.eprintln("ANTHROPIC_API_KEY is not set")
+                return 78
+            }
+            let model = flag_value(args, "--model") ?? DEFAULT_CLAUDE_MODEL
+            let dns_res = try { http.HostLookup.prewarm(["api.anthropic.com"])? }
+            if dns_res is .Err(_) {
+                emit_progress("Writing the recap…")
+            }
+            let res = try {
+                let text = claude_summarize(key, model, system_prompt, request_text)?
+                write_output(output_path, text)?
+            }
+            return match res {
+                .Ok(_) => 0
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(scrub(err.message, key))
+                    1
+                }
+            }
+        }
+
+        let key = (std.sys.Env.var("GEMINI_API_KEY") ?? "").trim()
+        if key.is_empty() {
+            std.sys.Stdio.eprintln("GEMINI_API_KEY is not set")
+            return 78
+        }
+        let model = flag_value(args, "--model") ?? DEFAULT_GEMINI_MODEL
+        let dns_res = try { http.HostLookup.prewarm(["generativelanguage.googleapis.com"])? }
+        if dns_res is .Err(_) {
+            emit_progress("Writing the recap…")
+        }
+        let res = try {
+            let text = gemini_summarize(key, model, system_prompt, request_text)?
+            write_output(output_path, text)?
+        }
+        return match res {
+            .Ok(_) => 0
+            .Err(err) => {
+                std.sys.Stdio.eprintln(scrub(err.message, key))
+                1
+            }
+        }
+    }
+
+    std.sys.Stdio.eprintln("unknown command: $cmd")
+    2
+}
+
+pub fn main() -> u8 {
+    let reactor_cfg = http.ClientReactorConfig {
+        allow_http: false,
+        allow_private_ips: false,
+        max_idle_per_host: 8,
+        max_idle_total: 16,
+        idle_pool_timeout_ms: 90_000,
+    }
+    let res = try {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.HostLookup.Cached(300_000_000_000),
+            http.Client.Reactor(reactor_cfg),
+        } {
+            run_cli()
+        }
+    }
+    match res {
+        .Ok(code) => code
+        .Err(_) => 1
+    }
+}

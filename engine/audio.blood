@@ -1,0 +1,338 @@
+namespace tape_engine
+
+pub const DIRECT_MAX_BYTES: u64 = 12 * 1024 * 1024
+
+@derive(std.Eq, std.Show)
+pub struct EngineError {
+    pub message: str
+    pub retryable: bool = false
+}
+
+/// Parsed PCM WAV layout for O(1) duration calculation and zero-copy in-memory slicing.
+@derive(Copy, std.Eq, std.Show)
+pub struct PcmWavInfo {
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub byte_rate: u32
+    pub block_align: u16
+    pub data_offset: u64
+    pub data_len: u64
+}
+
+pub fn cleanup_tree(path: str) needs { std.sys.Fs } {
+    let res = try { std.sys.Fs.remove_tree(path)? }
+    if res is .Err(_) {
+        return
+    }
+}
+
+pub fn make_temp_dir(base: str, prefix: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let dir = std.path.join(base, "$prefix-$pid-$nonce")
+    let res = try { std.sys.Fs.make_dir_all(dir)? }
+    match res {
+        .Ok(_) => dir
+        .Err(_) => fail EngineError { message: "could not create temporary audio workspace" }
+    }
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() + bytes[off + 1].to_u16() * 256
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        + bytes[off + 1].to_u32() * 256
+        + bytes[off + 2].to_u32() * 65536
+        + bytes[off + 3].to_u32() * 16777216
+}
+
+priv fn eq4(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    off + 4 <= bytes.len
+        && bytes[off] == a
+        && bytes[off + 1] == b
+        && bytes[off + 2] == c
+        && bytes[off + 3] == d
+}
+
+/// Sniffs Gemini-native audio containers directly from magic bytes (zero external tools).
+pub fn sniff_direct_audio_mime(bytes: [u8]) -> Option<str> {
+    if bytes.len < 12 {
+        return .None
+    }
+    if eq4(bytes, 0, 79, 103, 103, 83) {
+        return .Some("audio/ogg")
+    }
+    if eq4(bytes, 0, 82, 73, 70, 70) && eq4(bytes, 8, 87, 65, 86, 69) {
+        return .Some("audio/wav")
+    }
+    if eq4(bytes, 0, 102, 76, 97, 67) {
+        return .Some("audio/flac")
+    }
+    if bytes[0] == 73 && bytes[1] == 68 && bytes[2] == 51 {
+        return .Some("audio/mpeg")
+    }
+    if bytes[0] == 255 && (bytes[1] == 251 || bytes[1] == 243 || bytes[1] == 242) {
+        return .Some("audio/mpeg")
+    }
+    .None
+}
+
+/// Parses an uncompressed PCM WAV header in O(1) without spawning any subprocess.
+pub fn parse_pcm_wav_header(bytes: [u8]) -> Option<PcmWavInfo> {
+    if bytes.len < 44 {
+        return .None
+    }
+    if !eq4(bytes, 0, 82, 73, 70, 70) || !eq4(bytes, 8, 87, 65, 86, 69) {
+        return .None
+    }
+    let has_fmt = false
+    let channels: u16 = 0
+    let sample_rate: u32 = 0
+    let byte_rate: u32 = 0
+    let block_align: u16 = 0
+    let bits_per_sample: u16 = 0
+    let pos: u64 = 12
+
+    while pos + 8 <= bytes.len {
+        let chunk_size = read_u32_le(bytes, pos + 4).to_u64()
+        let body_start = pos + 8
+        if eq4(bytes, pos, 102, 109, 116, 32) {
+            if body_start + 16 > bytes.len {
+                return .None
+            }
+            let audio_fmt = read_u16_le(bytes, body_start)
+            let is_pcm = audio_fmt == 1
+                || (audio_fmt == 65534 && body_start + 26 <= bytes.len && read_u16_le(bytes, body_start + 24) == 1)
+            if !is_pcm {
+                return .None
+            }
+            channels = read_u16_le(bytes, body_start + 2)
+            sample_rate = read_u32_le(bytes, body_start + 4)
+            byte_rate = read_u32_le(bytes, body_start + 8)
+            block_align = read_u16_le(bytes, body_start + 12)
+            bits_per_sample = read_u16_le(bytes, body_start + 14)
+            has_fmt = byte_rate > 0 && block_align > 0 && channels > 0 && sample_rate > 0
+        } else if eq4(bytes, pos, 100, 97, 116, 97) {
+            if !has_fmt {
+                return .None
+            }
+            let avail = bytes.len - body_start
+            let dlen = if chunk_size == 0 || chunk_size > avail { avail } else { chunk_size }
+            if dlen == 0 {
+                return .None
+            }
+            return .Some(PcmWavInfo {
+                sample_rate,
+                channels,
+                bits_per_sample,
+                byte_rate,
+                block_align,
+                data_offset: body_start,
+                data_len: dlen,
+            })
+        }
+        let step = chunk_size + (chunk_size % 2)
+        if body_start + step <= pos {
+            break
+        }
+        pos = body_start + step
+    }
+    .None
+}
+
+pub fn wav_duration_seconds(info: PcmWavInfo) -> f64 {
+    info.data_len.to_f64() / info.byte_rate.to_f64()
+}
+
+pub fn write_pcm_wav_header(mut out: std.bytes.Bytes, info: PcmWavInfo, data_len: u64) {
+    let riff_size = (36 + data_len).to_u32()
+    let data_size = data_len.to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(info.channels)
+    out.push_u32_le(info.sample_rate)
+    out.push_u32_le(info.byte_rate)
+    out.push_u16_le(info.block_align)
+    out.push_u16_le(info.bits_per_sample)
+    out.push_str("data")
+    out.push_u32_le(data_size)
+}
+
+pub fn slice_pcm_wav(wav: [u8], info: PcmWavInfo, byte_start: u64, byte_len: u64) -> Vec<u8> {
+    let align = info.block_align.to_u64()
+    let aligned_start = (byte_start / align) * align
+    let max_len = if aligned_start < info.data_len { info.data_len - aligned_start } else { 0 }
+    let raw_len = if byte_len < max_len { byte_len } else { max_len }
+    let aligned_len = (raw_len / align) * align
+
+    let out = std.bytes.Bytes.with_capacity(44 + aligned_len)
+    write_pcm_wav_header(mut out, info, aligned_len)
+    let src_start = info.data_offset + aligned_start
+    let src_end = src_start + aligned_len
+    if src_end <= wav.len {
+        out.push_bytes(wav[src_start..src_end])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pure integer 20 ms frame energy scan to split long meetings on natural silence pauses (< 0.3 ms).
+pub fn find_silence_split(
+    wav: [u8],
+    info: PcmWavInfo,
+    target_byte: u64,
+    window_bytes: u64,
+) -> u64 {
+    let align = info.block_align.to_u64()
+    if info.bits_per_sample != 16 || align == 0 || info.data_len == 0 {
+        return (target_byte / align) * align
+    }
+    let lo_raw = if target_byte > window_bytes { target_byte - window_bytes } else { 0 }
+    let hi_raw = if target_byte + window_bytes < info.data_len {
+        target_byte + window_bytes
+    } else {
+        info.data_len
+    }
+    let lo = (lo_raw / align) * align
+    let hi = (hi_raw / align) * align
+    let frame_raw = info.byte_rate.to_u64() / 50
+    let frame_bytes = if frame_raw >= align { (frame_raw / align) * align } else { align }
+    if hi <= lo + frame_bytes {
+        return (target_byte / align) * align
+    }
+
+    let best_pos = (target_byte / align) * align
+    let best_energy = std.u64.MAX
+    let pos = lo
+    while pos + frame_bytes <= hi {
+        let energy: u64 = 0
+        let abs_start = info.data_offset + pos
+        let abs_end = abs_start + frame_bytes
+        if abs_end > wav.len {
+            break
+        }
+        let p = abs_start
+        while p + 1 < abs_end {
+            let u = wav[p].to_u32() + wav[p + 1].to_u32() * 256
+            let mag: u64 = if u >= 32768 { (65536 - u).to_u64() } else { u.to_u64() }
+            energy += mag
+            p += 4
+        }
+        if energy < best_energy {
+            best_energy = energy
+            best_pos = pos + ((frame_bytes / 2) / align) * align
+            if best_energy == 0 {
+                break
+            }
+        }
+        pos += frame_bytes
+    }
+    best_pos
+}
+
+/// Plans silence-aware `(start_byte, len_byte)` chunks across a PCM WAV recording.
+pub fn plan_silence_chunks(
+    wav: [u8],
+    info: PcmWavInfo,
+    chunk_seconds: f64,
+) -> (Vec<u64>, Vec<u64>) {
+    let align = info.block_align.to_u64()
+    let target_raw = (chunk_seconds * info.byte_rate.to_f64()).to_u64()
+    let target_chunk = if target_raw > align { (target_raw / align) * align } else { align }
+    let window = (5 * info.byte_rate.to_u64() / align) * align
+    let min_tail = target_chunk / 4
+
+    let starts: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let off: u64 = 0
+    while off < info.data_len {
+        let rem = info.data_len - off
+        if rem <= target_chunk + min_tail {
+            starts.push(off)
+            lens.push(rem)
+            break
+        }
+        let split = find_silence_split(wav, info, off + target_chunk, window)
+        let end = if split > off + align && split < info.data_len { split } else { off + target_chunk }
+        starts.push(off)
+        lens.push(end - off)
+        off = end
+    }
+    (starts, lens)
+}
+
+priv fn run_tool(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 600_000_000_000,
+    }
+    let res = try { std.sys.run_bytes(cmd, 65536)? }
+    match res {
+        .Ok(out) if out.spawn.is_none() && !out.timed_out => match out.status {
+            .Code { code } if code == 0 => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Converts any recording (.m4a, .mp3, .ogg, .wav, etc.) to 16 kHz mono 16-bit PCM WAV.
+/// Uses macOS built-in `afconvert` first (zero external installs needed on macOS), falling back to `ffmpeg`.
+pub fn convert_to_wav16k(
+    ffmpeg: str,
+    input_path: str,
+    wav_path: str,
+) needs { std.sys.Fs, std.sys.Process } fails { EngineError } {
+    let af_exists = std.sys.Fs.exists("/usr/bin/afconvert") ?? false
+    if af_exists {
+        let ok = run_tool(
+            "/usr/bin/afconvert",
+            [
+                "-f",
+                "WAVE",
+                "-d",
+                "LEI16@16000",
+                "-c",
+                "1",
+                input_path.clone(),
+                wav_path.clone(),
+            ],
+        )
+        if ok && (std.sys.Fs.exists(wav_path) ?? false) {
+            return
+        }
+    }
+    let ff_ok = run_tool(
+        ffmpeg,
+        [
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            input_path.clone(),
+            "-vn",
+            "-map_metadata",
+            "-1",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            wav_path.clone(),
+        ],
+    )
+    if !ff_ok {
+        fail EngineError { message: "could not convert audio to 16 kHz WAV (afconvert and ffmpeg failed)" }
+    }
+}

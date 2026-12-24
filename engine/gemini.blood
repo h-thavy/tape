@@ -1,0 +1,574 @@
+namespace tape_engine
+
+pub const DEFAULT_GEMINI_MODEL: str = "gemini-4-helium"
+pub const DEFAULT_FALLBACK_MODEL: str = "gemini-3.5-flash"
+pub const DEFAULT_THINKING_LEVEL: str = "off"
+pub const DEFAULT_CHUNK_SECONDS: f64 = 180.0
+pub const SMALLEST_SEGMENT_SECS: f64 = 45.0
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn scrub(text: str, secret: str) -> str {
+    if secret.is_empty() || !text.contains(secret) {
+        return text.clone()
+    }
+    text.replace(secret, "[REDACTED]")
+}
+
+pub fn emit_progress(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("PROGRESS:$msg")
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let byte_end: u64 = 0
+    while byte_end < s.len() && count < max_chars {
+        let dec = std.text.decode_char(s, byte_end)
+        if dec.len == 0 {
+            break
+        }
+        byte_end += dec.len
+        count += 1
+    }
+    s[0..byte_end].clone()
+}
+
+pub fn thinking_config_json(level: str) -> str {
+    let l = ascii_lower(level.trim())
+    if l == "off" || l == "0" || l == "none" {
+        "{\"thinkingBudget\":0}"
+    } else if l == "dynamic" || l == "-1" || l == "auto" {
+        "{\"thinkingBudget\":-1}"
+    } else if l == "low" || l == "medium" || l == "high" || l == "minimal" {
+        "{\"thinkingLevel\":\"$l\"}"
+    } else {
+        "{\"thinkingBudget\":0}"
+    }
+}
+
+priv fn stt_json_suffix(prompt: str, thinking_level: str, model: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(prompt.len() + 196)
+    out.push_str("\"}},{\"text\":")
+    std.json.push_str(mut out, prompt)
+    out.push_str("}]}],\"generationConfig\":{\"temperature\":0,\"maxOutputTokens\":65536,\"responseMimeType\":\"text/plain\"")
+    if !ascii_lower(model).contains("transcribe") {
+        let tc = thinking_config_json(thinking_level)
+        out.push_str(",\"thinkingConfig\":")
+        out.push_str(tc)
+    }
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+/// Single-allocation, zero-reallocation JSON payload builder using `base64_encode_into`.
+pub fn build_stt_payload_bytes(
+    audio_bytes: [u8],
+    mime: str,
+    prompt: str,
+    thinking_level: str,
+    model: str,
+) -> Vec<u8> {
+    let prefix = "{\"contents\":[{\"parts\":[{\"inlineData\":{\"mimeType\":\"$mime\",\"data\":\""
+    let suffix = stt_json_suffix(prompt, thinking_level, model)
+    let b64_len = std.enc.base64_encoded_len(audio_bytes.len, std.enc.Base64.Standard)
+    let total_len = prefix.len() + b64_len + suffix.len()
+
+    let v: Vec<u8> = Vec.new()
+    std.Vec.resize_u8(mut v, total_len, 0)
+    let buf = std.bytes.Bytes.from_vec(move v)
+    buf.copy_from_str(0, prefix, 0, prefix.len())
+    let b64_end = prefix.len() + b64_len
+    if b64_len > 0 {
+        let dst = buf.slice_mut(prefix.len(), b64_end)
+        let _ = std.enc.base64_encode_into(audio_bytes, std.enc.Base64.Standard, mut dst)
+    }
+    buf.copy_from_str(b64_end, suffix, 0, suffix.len())
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Zero-copy PCM WAV slice payload builder (44-byte WAV header + 1st PCM byte = 45 bytes -> 60 base64 chars,
+/// followed directly by remaining PCM slice into ONE pre-sized buffer).
+pub fn build_pcm_slice_payload_bytes(
+    wav: [u8],
+    info: PcmWavInfo,
+    byte_start: u64,
+    byte_len: u64,
+    prompt: str,
+    thinking_level: str,
+    model: str,
+) -> Vec<u8> {
+    let align = info.block_align.to_u64()
+    let aligned_start = (byte_start / align) * align
+    let max_len = if aligned_start < info.data_len { info.data_len - aligned_start } else { 0 }
+    let raw_len = if byte_len < max_len { byte_len } else { max_len }
+    let aligned_len = (raw_len / align) * align
+    let src_start = info.data_offset + aligned_start
+    let src_end = src_start + aligned_len
+    if aligned_len == 0 || src_end > wav.len {
+        let empty_wav = slice_pcm_wav(wav, info, byte_start, byte_len)
+        return build_stt_payload_bytes(empty_wav, "audio/wav", prompt, thinking_level, model)
+    }
+
+    let prefix = "{\"contents\":[{\"parts\":[{\"inlineData\":{\"mimeType\":\"audio/wav\",\"data\":\""
+    let suffix = stt_json_suffix(prompt, thinking_level, model)
+    let wav_total = 44 + aligned_len
+    let b64_total = std.enc.base64_encoded_len(wav_total, std.enc.Base64.Standard)
+    let total_len = prefix.len() + b64_total + suffix.len()
+
+    let head45 = std.bytes.Bytes.with_capacity(45)
+    write_pcm_wav_header(mut head45, info, aligned_len)
+    head45.push_byte(wav[src_start])
+    let head45_vec = std.bytes.Bytes.into_vec(move head45)
+
+    let v: Vec<u8> = Vec.new()
+    std.Vec.resize_u8(mut v, total_len, 0)
+    let buf = std.bytes.Bytes.from_vec(move v)
+    buf.copy_from_str(0, prefix, 0, prefix.len())
+
+    let b64_pos = prefix.len()
+    let head_dst = buf.slice_mut(b64_pos, b64_pos + 60)
+    let _ = std.enc.base64_encode_into(head45_vec, std.enc.Base64.Standard, mut head_dst)
+
+    let tail_pcm = wav[src_start + 1..src_end]
+    let tail_b64_len = std.enc.base64_encoded_len(tail_pcm.len, std.enc.Base64.Standard)
+    if tail_b64_len > 0 {
+        let tail_dst = buf.slice_mut(b64_pos + 60, b64_pos + 60 + tail_b64_len)
+        let _ = std.enc.base64_encode_into(tail_pcm, std.enc.Base64.Standard, mut tail_dst)
+    }
+
+    buf.copy_from_str(b64_pos + b64_total, suffix, 0, suffix.len())
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn extract_gemini_text(key: str, body: str) -> str fails { EngineError } {
+    let root = try { std.json.Value.parse(body)? } catch {
+        _ => fail EngineError { message: "Gemini returned invalid JSON", retryable: true }
+    }
+    let candidates = match root.get_view("candidates") {
+        .Some(c) if c.is_array() && c.len() > 0 => c
+        _ => {
+            let reason = match root.get_view("promptFeedback") {
+                .Some(pf) => match pf.get_view("blockReason") {
+                    .Some(br) => br.as_str() ?? "unspecified"
+                    .None => "unspecified"
+                }
+                .None => "unspecified"
+            }
+            let safe = scrub(reason, key)
+            fail EngineError { message: "Gemini returned no candidates (blockReason: $safe)", retryable: true }
+        }
+    }
+    let .Some(first) = candidates.at_view(0) else {
+        fail EngineError { message: "Gemini returned empty candidates", retryable: true }
+    }
+    let parts_opt: Option<view std.json.Value> = match first.get_view("content") {
+        .Some(c) => c.get_view("parts")
+        .None => .None
+    }
+    let out = std.bytes.Bytes.new()
+    if parts_opt is .Some(parts) {
+        if parts.is_array() {
+            for i in 0..parts.len() {
+                if parts.at_view(i) is .Some(part) {
+                    if part.get_view("text") is .Some(tv) {
+                        if tv.as_str() is .Some(t) {
+                            out.push_str(t)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let text = (out.to_str() ?? "").trim()
+    if text.is_empty() {
+        let finish = match first.get_view("finishReason") {
+            .Some(f) => f.as_str() ?? "empty"
+            .None => "empty"
+        }
+        fail EngineError { message: "Gemini returned empty transcript (finishReason: $finish)", retryable: true }
+    }
+    text
+}
+
+priv fn make_gemini_req(
+    key: str,
+    model: str,
+    move payload_bytes: Vec<u8>,
+) -> http.ClientRequest fails { EngineError } {
+    let url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+    let built = try {
+        http.ClientRequest.post(url)
+            .with_header("x-goog-api-key", key)?
+            .with_header("Content-Type", "application/json")?
+            .with_bytes_body(move payload_bytes)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 15_000,
+                headers_ms: 600_000,
+                total_ms: 600_000,
+                idle_ms: 90_000,
+            })
+            .with_max_response_bytes(16 * 1024 * 1024)
+    }
+    match built {
+        .Ok(r) => r
+        .Err(_) => fail EngineError { message: "invalid Gemini API key header", retryable: false }
+    }
+}
+
+priv fn parse_gemini_http_response(
+    key: str,
+    status: u16,
+    body: str,
+) -> str fails { EngineError } {
+    if status >= 200 && status < 300 {
+        return extract_gemini_text(key, body)?
+    }
+    let safe_body = truncate_chars(scrub(body, key), 300)
+    if status == 401 || status == 403 || (status == 400 && ascii_lower(safe_body).contains("api key")) {
+        fail EngineError { message: "Gemini didn't accept the API key. Check it in Settings.", retryable: false }
+    }
+    if status == 429 {
+        fail EngineError { message: "Gemini's rate limit or quota was reached. Try again in a while.", retryable: true }
+    }
+    fail EngineError { message: "Gemini error $status: $safe_body", retryable: status >= 500 || status == 408 }
+}
+
+pub fn gemini_call_bytes(
+    key: str,
+    model: str,
+    move payload_bytes: Vec<u8>,
+) -> str needs { http.Client } fails { EngineError } {
+    let req = make_gemini_req(key, model, move payload_bytes)?
+    let resp = try { http.Client.execute(req)? } catch {
+        e => {
+            let safe = scrub(e.describe(), key)
+            fail EngineError { message: "Gemini HTTP error: $safe", retryable: true }
+        }
+    }
+    let body = try { resp.text()? } catch {
+        e => {
+            let safe = scrub(e.describe(), key)
+            fail EngineError { message: "Gemini decode error: $safe", retryable: true }
+        }
+    }
+    parse_gemini_http_response(key, resp.status, body)?
+}
+
+pub fn part_prompt(base_prompt: str, part_num: u64, total_parts: u64) -> str {
+    "$base_prompt\n\nThis is part $part_num of $total_parts of a longer recording. Write the times from the start of this part ([00:00] is where this part begins). Reply with transcript lines only, each starting with its time: no introduction, notes or comments."
+}
+
+pub fn stretch_prompt(base_prompt: str) -> str {
+    "$base_prompt\n\nThis is a short stretch of a longer recording. Write the times from the start of this part ([00:00] is where this part begins). Reply with transcript lines only, each starting with its time: no introduction, notes or comments."
+}
+
+/// Calls primary model then fallback model on retryable failure for one PCM slice.
+priv fn call_pcm_with_fallback(
+    key: str,
+    model: str,
+    fallback_model: str,
+    thinking_level: str,
+    wav_bytes: [u8],
+    info: PcmWavInfo,
+    byte_start: u64,
+    byte_len: u64,
+    prompt: str,
+    require_timed: bool,
+) -> str needs { http.Client, std.sys.Clock } fails { EngineError } {
+    let last_err = EngineError { message: "Gemini transcription failed", retryable: true }
+    for attempt in 0..2 {
+        let p1 = build_pcm_slice_payload_bytes(wav_bytes, info, byte_start, byte_len, prompt, thinking_level, model)
+        let r1 = try { gemini_call_bytes(key, model, move p1)? }
+        match r1 {
+            .Ok(raw) => {
+                if !require_timed {
+                    return raw
+                }
+                let cleaned = clean_part(raw)
+                if !cleaned.is_empty() {
+                    return cleaned
+                }
+                last_err = EngineError { message: "Gemini's answer had no timed lines.", retryable: true }
+            }
+            .Err(err) => {
+                if !err.retryable {
+                    fail err
+                }
+                last_err = err
+                if !fallback_model.is_empty() && fallback_model != model {
+                    let p2 = build_pcm_slice_payload_bytes(wav_bytes, info, byte_start, byte_len, prompt, thinking_level, fallback_model)
+                    let r2 = try { gemini_call_bytes(key, fallback_model, move p2)? }
+                    if r2 is .Ok(raw2) {
+                        if !require_timed {
+                            return raw2
+                        }
+                        let cleaned2 = clean_part(raw2)
+                        if !cleaned2.is_empty() {
+                            return cleaned2
+                        }
+                    }
+                }
+            }
+        }
+        if attempt == 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000_000 })
+        }
+    }
+    fail last_err
+}
+
+/// Transcribes one PCM slice with recursive halving down to SMALLEST_SEGMENT_SECS (45s),
+/// shifting timestamps onto the full recording's clock.
+pub fn transcribe_pcm_span(
+    key: str,
+    model: str,
+    fallback_model: str,
+    thinking_level: str,
+    wav_bytes: [u8],
+    info: PcmWavInfo,
+    byte_start: u64,
+    byte_len: u64,
+    base_prompt: str,
+    whole: bool,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { EngineError } {
+    let offset_secs = byte_start.to_f64() / info.byte_rate.to_f64()
+    let span_secs = byte_len.to_f64() / info.byte_rate.to_f64()
+    let prompt = if whole { base_prompt.clone() } else { stretch_prompt(base_prompt) }
+
+    let res = try {
+        call_pcm_with_fallback(
+            key,
+            model,
+            fallback_model,
+            thinking_level,
+            wav_bytes,
+            info,
+            byte_start,
+            byte_len,
+            prompt,
+            !whole,
+        )?
+    }
+    match res {
+        .Ok(text) => {
+            if whole { text } else { shift_timestamps(text, offset_secs) }
+        }
+        .Err(err) => {
+            if !err.retryable {
+                fail err
+            }
+            if span_secs <= SMALLEST_SEGMENT_SECS * 2.0 {
+                let s0 = stamp(offset_secs)
+                let s1 = stamp(offset_secs + span_secs)
+                return "[$s0] [$GAP_MARK $s0–$s1]"
+            }
+            emit_progress("Retrying in smaller pieces…")
+            let align = info.block_align.to_u64()
+            let half = ((byte_len / 2) / align) * align
+            if half == 0 || half >= byte_len {
+                let s0 = stamp(offset_secs)
+                let s1 = stamp(offset_secs + span_secs)
+                return "[$s0] [$GAP_MARK $s0–$s1]"
+            }
+            let first = transcribe_pcm_span(
+                key, model, fallback_model, thinking_level, wav_bytes, info, byte_start, half, base_prompt, false,
+            )?
+            let second = transcribe_pcm_span(
+                key, model, fallback_model, thinking_level, wav_bytes, info, byte_start + half, byte_len - half, base_prompt, false,
+            )?
+            "$first\n\n$second"
+        }
+    }
+}
+
+/// Full recording transcription pipeline:
+/// 1) Converts to 16 kHz mono PCM WAV (skipping conversion if already PCM WAV).
+/// 2) Splits long recordings on pure-Blood integer VAD silence boundaries.
+/// 3) Fires up to 6 chunks concurrently via `http.Client.execute_all` on ONE non-blocking reactor.
+/// 4) Falls back to `gemini-3.5-flash` and recursive halving on any failed stretch.
+pub fn transcribe_recording(
+    key: str,
+    audio_path: str,
+    base_prompt: str,
+    model: str,
+    fallback_model: str,
+    thinking_level: str,
+    chunk_seconds: f64,
+    temp_base: str,
+    ffmpeg: str,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { EngineError } {
+    emit_progress("Preparing the audio…")
+    let raw = try { std.sys.Fs.read(audio_path)? } catch {
+        _ => fail EngineError { message: "could not read recording audio file", retryable: false }
+    }
+
+    // Fast path: compact direct Gemini-native audio (e.g. short WAV/OGG/MP3/FLAC) skips conversion.
+    if raw.len() <= DIRECT_MAX_BYTES {
+        if sniff_direct_audio_mime(raw) is .Some(mime) {
+            let direct_ok = if mime == "audio/wav" {
+                match parse_pcm_wav_header(raw) {
+                    .Some(h) => wav_duration_seconds(h) <= chunk_seconds * 1.2
+                    .None => false
+                }
+            } else {
+                raw.len() <= 2 * 1024 * 1024
+            }
+            if direct_ok {
+                emit_progress("Transcribing…")
+                let p = build_stt_payload_bytes(raw, mime, base_prompt, thinking_level, model)
+                let res = try { gemini_call_bytes(key, model, move p)? }
+                if res is .Ok(text) {
+                    if has_real_transcript(text) {
+                        return text
+                    }
+                }
+            }
+        }
+    }
+
+    let wav_bytes: Vec<u8> = match parse_pcm_wav_header(raw) {
+        .Some(_) => raw
+        .None => {
+            let work_dir = make_temp_dir(temp_base, "tape-engine")?
+            defer cleanup_tree(work_dir)
+            let wav_path = std.path.join(work_dir, "speech.wav")
+            convert_to_wav16k(ffmpeg, audio_path, wav_path)?
+            try { std.sys.Fs.read(wav_path)? } catch {
+                _ => fail EngineError { message: "could not read converted WAV", retryable: false }
+            }
+        }
+    }
+
+    let info = match parse_pcm_wav_header(wav_bytes) {
+        .Some(h) => h
+        .None => fail EngineError { message: "converted audio is not valid PCM WAV", retryable: false }
+    }
+    let total_secs = wav_duration_seconds(info)
+    if total_secs <= 0.0 {
+        fail EngineError { message: "recording has zero audio duration", retryable: false }
+    }
+
+    let final_text = if total_secs <= chunk_seconds * 1.2 {
+        emit_progress("Transcribing…")
+        transcribe_pcm_span(key, model, fallback_model, thinking_level, wav_bytes, info, 0, info.data_len, base_prompt, true)?
+    } else {
+        let (starts, lens) = plan_silence_chunks(wav_bytes, info, chunk_seconds)
+        let count = starts.len()
+        emit_progress("Transcribing $count parts in parallel…")
+
+        let reqs: Vec<http.ClientRequest> = []
+        for i in 0..count {
+            let pr = part_prompt(base_prompt, i + 1, count)
+            let payload = build_pcm_slice_payload_bytes(wav_bytes, info, starts[i], lens[i], pr, thinking_level, model)
+            let req = make_gemini_req(key, model, move payload)?
+            reqs.push(move req)
+        }
+
+        let results = http.Client.execute_all(reqs, 6)
+        let parts_out: Vec<str> = []
+        for i in 0..count {
+            let offset_secs = starts[i].to_f64() / info.byte_rate.to_f64()
+            let batch_ok: Option<str> = match results[i] {
+                .Ok(resp) if resp.status >= 200 && resp.status < 300 => {
+                    let body_res = try { resp.text()? }
+                    match body_res {
+                        .Ok(body) => {
+                            let ex = try { extract_gemini_text(key, body)? }
+                            match ex {
+                                .Ok(raw_txt) => {
+                                    let cleaned = clean_part(raw_txt)
+                                    if !cleaned.is_empty() {
+                                        .Some(shift_timestamps(cleaned, offset_secs))
+                                    } else {
+                                        .None
+                                    }
+                                }
+                                .Err(_) => .None
+                            }
+                        }
+                        .Err(_) => .None
+                    }
+                }
+                .Ok(resp) if resp.status == 401 || resp.status == 403 => {
+                    fail EngineError { message: "Gemini didn't accept the API key. Check it in Settings.", retryable: false }
+                }
+                _ => .None
+            }
+            match batch_ok {
+                .Some(txt) => parts_out.push(move txt)
+                .None => {
+                    let recovered = transcribe_pcm_span(
+                        key,
+                        model,
+                        fallback_model,
+                        thinking_level,
+                        wav_bytes,
+                        info,
+                        starts[i],
+                        lens[i],
+                        base_prompt,
+                        false,
+                    )?
+                    parts_out.push(move recovered)
+                }
+            }
+        }
+        std.text.join(parts_out, "\n\n")
+    }
+
+    if !has_real_transcript(final_text) {
+        fail EngineError {
+            message: "Gemini couldn't transcribe any of the recording. Try again later.",
+            retryable: true,
+        }
+    }
+    final_text
+}
+
+/// Generates a full Tape Markdown meeting recap via Gemini (supports Gemini-only setups without Anthropic).
+pub fn gemini_summarize(
+    key: str,
+    model: str,
+    system_prompt: str,
+    request_text: str,
+) -> str needs { http.Client, std.sys.Clock } fails { EngineError } {
+    let out = std.bytes.Bytes.with_capacity(system_prompt.len() + request_text.len() + 256)
+    out.push_str("{\"systemInstruction\":{\"parts\":[{\"text\":")
+    std.json.push_str(mut out, system_prompt)
+    out.push_str("}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":")
+    std.json.push_str(mut out, request_text)
+    out.push_str("}]}],\"generationConfig\":{\"temperature\":0.2,\"maxOutputTokens\":65536,\"thinkingConfig\":{\"thinkingLevel\":\"low\"}}}")
+    let payload_bytes = std.bytes.Bytes.into_vec(move out)
+
+    let last_err = EngineError { message: "Gemini recap failed", retryable: true }
+    for attempt in 0..2 {
+        let copy = Vec.with_capacity<u8>(payload_bytes.len())
+        let cb = std.bytes.Bytes.from_vec(move copy)
+        cb.push_bytes(payload_bytes)
+        let res = try { gemini_call_bytes(key, model, std.bytes.Bytes.into_vec(move cb))? }
+        match res {
+            .Ok(text) => return text
+            .Err(err) => {
+                if !err.retryable {
+                    fail err
+                }
+                last_err = err
+            }
+        }
+        if attempt == 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000_000 })
+        }
+    }
+    fail last_err
+}

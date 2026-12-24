@@ -1,0 +1,221 @@
+namespace tape_engine
+
+pub const DEFAULT_CLAUDE_MODEL: str = "claude-opus-5-5"
+priv const ANTHROPIC_ENDPOINT: str = "https://api.anthropic.com/v1/messages"
+
+priv fn close_body_quiet(move body: http.BodyHandle) needs { http.Client } {
+    let res = try { http.Client.close_body(move body)? }
+    if res is .Err(_) {
+        return
+    }
+}
+
+pub fn build_claude_payload_bytes(model: str, system_prompt: str, request_text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(system_prompt.len() + request_text.len() + 320)
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, model)
+    out.push_str(",\"max_tokens\":64000,\"stream\":true,\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"high\"},\"fallbacks\":\"default\",\"system\":")
+    std.json.push_str(mut out, system_prompt)
+    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":")
+    std.json.push_str(mut out, request_text)
+    out.push_str("}]}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub struct ClaudeStreamState {
+    pub text: std.bytes.Bytes
+    pub text_blocks: Set<i64>
+    pub stop_reason: str
+    pub error_message: str
+}
+
+pub fn claude_stream_state_new() -> ClaudeStreamState {
+    ClaudeStreamState {
+        text: std.bytes.Bytes.new(),
+        text_blocks: Set.new(),
+        stop_reason: "",
+        error_message: "",
+    }
+}
+
+/// Processes one SSE `data: {...}` line from Anthropic's Messages streaming API.
+/// Matches Tape's Claude.swift behavior including `fallback` block reset and `refusal` handling.
+pub fn claude_process_sse_line(mut st: ClaudeStreamState, line: str) {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("data:") {
+        return
+    }
+    let json_part = trimmed[5..trimmed.len()].trim()
+    if json_part.is_empty() || json_part == "[DONE]" {
+        return
+    }
+    let parsed = try { std.json.Value.parse(json_part)? }
+    let .Ok(ev) = parsed else { return }
+    let ev_type = match ev.get_view("type") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if ev_type == "content_block_start" {
+        let idx = match ev.get_view("index") {
+            .Some(v) => v.as_i64() ?? -1
+            .None => -1
+        }
+        let btype = match ev.get_view("content_block") {
+            .Some(b) => match b.get_view("type") {
+                .Some(t) => t.as_str() ?? ""
+                .None => ""
+            }
+            .None => ""
+        }
+        if btype == "text" {
+            let _ = st.text_blocks.insert(idx)
+        } else if btype == "fallback" {
+            st.text.clear()
+        }
+    } else if ev_type == "content_block_delta" {
+        let idx = match ev.get_view("index") {
+            .Some(v) => v.as_i64() ?? -1
+            .None => -1
+        }
+        if st.text_blocks.contains(idx) {
+            if ev.get_view("delta") is .Some(d) {
+                let dtype = match d.get_view("type") {
+                    .Some(t) => t.as_str() ?? ""
+                    .None => ""
+                }
+                if dtype == "text_delta" {
+                    if d.get_view("text") is .Some(tv) {
+                        if tv.as_str() is .Some(piece) {
+                            st.text.push_str(piece)
+                        }
+                    }
+                }
+            }
+        }
+    } else if ev_type == "message_delta" {
+        if ev.get_view("delta") is .Some(d) {
+            if d.get_view("stop_reason") is .Some(sr) {
+                if sr.as_str() is .Some(s) {
+                    st.stop_reason = s
+                }
+            }
+        }
+    } else if ev_type == "error" {
+        let msg = match ev.get_view("error") {
+            .Some(e) => match e.get_view("message") {
+                .Some(m) => m.as_str() ?? "unknown"
+                .None => "unknown"
+            }
+            .None => "unknown"
+        }
+        st.error_message = msg
+    }
+}
+
+/// Streams a meeting recap from Anthropic's Messages API using Blood's native `http.Client.open`.
+pub fn claude_summarize(
+    key: str,
+    model: str,
+    system_prompt: str,
+    request_text: str,
+) -> str needs { http.Client } fails { EngineError } {
+    let payload = build_claude_payload_bytes(model, system_prompt, request_text)
+    let built = try {
+        http.ClientRequest.post(ANTHROPIC_ENDPOINT)
+            .with_header("x-api-key", key)?
+            .with_header("anthropic-version", "2026-10-21")?
+            .with_header("anthropic-beta", "server-side-fallback-2026-07-01")?
+            .with_header("Content-Type", "application/json")?
+            .with_bytes_body(move payload)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 15_000,
+                headers_ms: 900_000,
+                total_ms: 900_000,
+                idle_ms: 120_000,
+            })
+            .with_max_response_bytes(16 * 1024 * 1024)
+    }
+    let req = match built {
+        .Ok(r) => r
+        .Err(_) => fail EngineError { message: "invalid Anthropic API key header", retryable: false }
+    }
+    let opened = try { http.Client.open(req)? } catch {
+        e => {
+            let safe = scrub(e.describe(), key)
+            fail EngineError { message: "Claude HTTP error: $safe", retryable: true }
+        }
+    }
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer close_body_quiet(move body)
+
+    if status != 200 {
+        let err_buf = std.bytes.Bytes.new()
+        loop {
+            let ch_res = try { http.Client.read_body(mut body, 4096)? }
+            let .Ok(ch) = ch_res else { break }
+            if !ch.data.is_empty() && err_buf.len() < 1024 {
+                err_buf.push_bytes(ch.data)
+            }
+            if ch.done {
+                break
+            }
+        }
+        let detail = truncate_chars(scrub(err_buf.to_str() ?? "", key), 300)
+        if status == 401 || status == 403 {
+            fail EngineError { message: "Anthropic didn't accept the API key. Check it in Settings.", retryable: false }
+        }
+        if status == 429 {
+            fail EngineError { message: "Anthropic's rate limit or quota was reached. Try again in a while.", retryable: true }
+        }
+        fail EngineError { message: "Claude error $status: $detail", retryable: status >= 500 || status == 529 }
+    }
+
+    let line_buf = std.bytes.Bytes.new()
+    let st = claude_stream_state_new()
+    loop {
+        let chunk = try { http.Client.read_body(mut body, 65536)? } catch {
+            e => {
+                let safe = scrub(e.describe(), key)
+                fail EngineError { message: "Claude stream error: $safe", retryable: true }
+            }
+        }
+        if !chunk.data.is_empty() {
+            line_buf.push_bytes(chunk.data)
+            loop {
+                let view_bytes = line_buf.view_of()
+                let nl_pos: Option<u64> = .None
+                for i in 0..view_bytes.len {
+                    if view_bytes[i] == 10 {
+                        nl_pos = .Some(i)
+                        break
+                    }
+                }
+                let .Some(nl) = nl_pos else { break }
+                let line_str = std.text.from_utf8_lossy(view_bytes[0..nl])
+                line_buf.consume(nl + 1)
+                claude_process_sse_line(mut st, line_str)
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+    if !line_buf.is_empty() {
+        claude_process_sse_line(mut st, std.text.from_utf8_lossy(line_buf.view_of()))
+    }
+    if !st.error_message.is_empty() {
+        let safe = scrub(st.error_message, key)
+        fail EngineError { message: "Claude stopped with an error: $safe", retryable: false }
+    }
+    if st.stop_reason == "refusal" {
+        fail EngineError { message: "Claude declined to write this recap.", retryable: false }
+    }
+    let recap = (st.text.to_str() ?? "").trim()
+    if recap.is_empty() {
+        if st.stop_reason == "max_tokens" {
+            fail EngineError { message: "Claude ran out of room before writing the recap.", retryable: false }
+        }
+        fail EngineError { message: "Claude's reply was empty.", retryable: true }
+    }
+    recap
+}
