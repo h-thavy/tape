@@ -57,5 +57,9 @@ enum APIKeys {
         SecItemAdd(item as CFDictionary, nil)
     }
 
-    static var complete: Bool { Service.allCases.allSatisfy { get($0) != nil } }
+    /// When the Blood processing engine is bundled, Gemini alone can handle both transcription and recaps;
+    /// otherwise both Gemini and Anthropic keys are required.
+    static var complete: Bool {
+        Self.get(.gemini) != nil && (BloodEngine.isAvailable || Self.get(.anthropic) != nil)
+    }
 }

@@ -65,8 +65,12 @@ struct SettingsPage: View {
 
             section("Recaps") {
                 SettingsCard {
-                    KeyRow(service: .gemini, detail: "Listens to the call and writes the transcript, Khmer and English as spoken (Gemini 3.8 Flash).")
-                    KeyRow(service: .anthropic, detail: "Writes the recap from the transcript (Claude Opus 5.5).")
+                    KeyRow(service: .gemini, detail: BloodEngine.isAvailable
+                        ? "Listens to the call and writes the transcript via the Blood engine (Gemini 4 Helium; also writes recaps if no Anthropic key is set)."
+                        : "Listens to the call and writes the transcript, Khmer and English as spoken (Gemini 3.8 Flash).")
+                    KeyRow(service: .anthropic, detail: BloodEngine.isAvailable
+                        ? "Optional: writes the recap from the transcript with Claude Opus 5.5 (otherwise Gemini writes it)."
+                        : "Writes the recap from the transcript (Claude Opus 5.5).")
                     SettingsRow(title: "Make recaps automatically",
                                 detail: "Off: a recording waits until you press Make recap, so credits are only used for the calls you want recapped.",
                                 last: true) {

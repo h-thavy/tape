@@ -30,13 +30,36 @@ APP="$OUT_DIR/Tape.app"
 swift build -c release --product Tape
 BIN_DIR="$(swift build -c release --show-bin-path)"
 
+# Build the optional Blood processing engine (`tape-engine`) when the Blood compiler is installed.
+BLOOD_BIN=""
+if command -v blood >/dev/null 2>&1; then
+  BLOOD_BIN="$(command -v blood)"
+elif [[ -x "$HOME/.blood/bin/blood" ]]; then
+  BLOOD_BIN="$HOME/.blood/bin/blood"
+fi
+ENGINE_BIN=""
+if [[ -n "$BLOOD_BIN" && -f "engine/package.blood" ]]; then
+  echo "Building Blood processing engine (tape-engine)..."
+  (cd engine && "$BLOOD_BIN" build tape_engine.main --release --opt 3 --lto full -o ./tape-engine)
+  ENGINE_BIN="engine/tape-engine"
+else
+  echo "Note: Blood compiler not found; Tape.app will use the Swift processing fallback."
+fi
+
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Tape" "$APP/Contents/MacOS/Tape"
+if [[ -n "$ENGINE_BIN" && -x "$ENGINE_BIN" ]]; then
+  cp "$ENGINE_BIN" "$APP/Contents/MacOS/tape-engine"
+  chmod 755 "$APP/Contents/MacOS/tape-engine"
+fi
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # regenerate: swift scripts/make-icon.swift
 cp -R "$BIN_DIR/Tape_TapeCore.bundle" "$APP/Contents/Resources/" # recap PDF stylesheet
 cp -R Resources/Fonts "$APP/Contents/Resources/Fonts"            # Geist and Geist Mono (OFL)
+if [[ -x "$APP/Contents/MacOS/tape-engine" ]]; then
+  codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/tape-engine"
+fi
 codesign --force --options runtime --sign "$SIGN_IDENTITY" --entitlements Resources/Tape.entitlements "$APP"
 # Register the fresh bundle with LaunchServices (dev builds only; releases are registered by the installer).
 if [[ "$OUT_DIR" == "build" ]]; then
