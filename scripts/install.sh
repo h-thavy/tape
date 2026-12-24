@@ -130,5 +130,5 @@ fi
 if [[ "${TAPE_NO_OPEN:-0}" != "1" ]]; then
   open "$dest/$APP_NAME"
   echo
-  info "Tape is open. Add your Gemini and Anthropic API keys in Settings to get a recap of every call."
+  info "Tape is open. Add your Gemini API key in Settings (Anthropic is optional for Claude recaps)."
 fi
