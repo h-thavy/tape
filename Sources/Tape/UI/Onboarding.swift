@@ -130,9 +130,9 @@ private struct OnboardingView: View {
             "Any call, in any app. The recording is saved the moment the call ends, sounding exactly like the call, and you can turn it into a transcript and a recap. No account: your recordings stay on this Mac.",
             "Zoom, Google Meet, Teams, Slack, WhatsApp… when an app starts a call, Tape asks in the notch. One click records, and it stops by itself when the call ends.",
             "While you're muted in the meeting, your mic is left out of the recording entirely. Unmute to speak and it's recorded again. The others are always recorded.",
-            "Press Make recap on a recording: Gemini writes the transcript, Khmer and English as spoken, and Claude the recap, with each topic's decisions, the next steps and a link to the moment it was said. Only the calls you choose use your credits.",
+            "Press Make recap on a recording: Gemini writes the transcript (Khmer and English as spoken) and the recap, with each topic's decisions, the next steps and a link to the moment it was said — or switch recaps to Claude in Settings. Only the calls you choose use your credits.",
             "Tape needs your microphone (your voice), system audio recording (the other people), and Accessibility (to see the call's mute button). Nothing leaves your Mac except to make a recap.",
-            "Recaps use your own Gemini and Anthropic keys, kept in your Mac's Keychain. You can also add them later in Settings.",
+            "A Gemini API key handles both transcription and recaps out of the box (Anthropic is optional if you switch recaps to Claude in Settings). Keys stay in your Mac's Keychain.",
             "Tape waits in the notch and the menu bar. Hover over the notch any time to record, import a recording or open Tape.",
         ][step]
     }
@@ -149,7 +149,7 @@ private struct OnboardingView: View {
         } else if step == 5 {
             VStack(spacing: 8) {
                 KeyField(service: .gemini)
-                KeyField(service: .anthropic)
+                KeyField(service: .anthropic, optional: settings.summaryProvider == .gemini)
             }
             .padding(.top, 8)
         }
@@ -624,12 +624,14 @@ private struct PermissionList: View {
 
 private struct KeyField: View {
     let service: APIKeys.Service
+    var optional = false
     @ObservedObject private var settings = SettingsModel.shared
     @State private var draft = ""
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(service.title).font(Theme.sans(13, .medium)).frame(width: 150, alignment: .leading)
+            Text(optional ? "\(service.title) (optional)" : service.title)
+                .font(Theme.sans(13, .medium)).frame(width: 190, alignment: .leading)
             if let saved = APIKeys.get(service) {
                 Label("Saved ••••\(saved.suffix(4))", systemImage: "checkmark.circle.fill").font(Theme.sans(12.5, .medium))
                     .foregroundStyle(Theme.ready)

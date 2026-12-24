@@ -62,6 +62,25 @@ final class Library: ObservableObject {
         "ogg": "audio/ogg", "opus": "audio/opus", "aiff": "audio/aiff", "aif": "audio/aiff", "webm": "audio/webm",
     ]
 
+    static var checkpointsFolder: URL {
+        Recordings.inProgress.deletingLastPathComponent().appendingPathComponent("Transcription", isDirectory: true)
+    }
+
+    func checkpointURL(for id: String) -> URL {
+        Self.checkpointsFolder.appendingPathComponent(id + ".json")
+    }
+
+    func checkpointAudioURL(for id: String) -> URL {
+        Self.checkpointsFolder.appendingPathComponent(id + ".m4a")
+    }
+
+    func removeCheckpoints(for id: String) {
+        let fm = FileManager.default
+        for url in [checkpointURL(for: id), checkpointAudioURL(for: id)] where fm.fileExists(atPath: url.path) {
+            try? fm.removeItem(at: url)
+        }
+    }
+
     func audioURL(_ item: RecordingItem) -> URL { Recordings.folder.appendingPathComponent(item.audioFile) }
     func transcriptURL(_ item: RecordingItem) -> URL { Recordings.folder.appendingPathComponent(item.id + ".transcript.txt") }
     func recapURL(_ item: RecordingItem) -> URL { Recordings.folder.appendingPathComponent(item.id + ".recap.md") }
@@ -95,7 +114,21 @@ final class Library: ObservableObject {
             known[index].app = known[index].app?.replacingOccurrences(of: #" \d+$"#, with: "", options: .regularExpression)
         }
         items = known.sorted { $0.created > $1.created }
+        pruneOrphanCheckpoints()
         save()
+    }
+
+    /// Removes leftover transcription checkpoints whose recording was deleted or already has a finished transcript.
+    private func pruneOrphanCheckpoints() {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: Self.checkpointsFolder, includingPropertiesForKeys: nil) else { return }
+        let liveIDs = Set(items.filter { transcript($0)?.isEmpty != false }.map(\.id))
+        for file in files {
+            let id = file.deletingPathExtension().lastPathComponent
+            if !liveIDs.contains(id) {
+                try? fm.removeItem(at: file)
+            }
+        }
     }
 
     /// A recording found in the folder: its date from the name ("2026-10-30 14.05 Zoom"), else the file's.
@@ -203,7 +236,10 @@ final class Library: ObservableObject {
                     log.error("Couldn't move \(url.lastPathComponent, privacy: .public) to the Trash: \(error.localizedDescription, privacy: .public)")
                 }
             }
-            if !FileManager.default.fileExists(atPath: audioURL(item).path) { moved.insert(item.id) }
+            if !FileManager.default.fileExists(atPath: audioURL(item).path) {
+                removeCheckpoints(for: item.id)
+                moved.insert(item.id)
+            }
         }
         items.removeAll { moved.contains($0.id) }
         save()
@@ -241,6 +277,11 @@ final class Library: ObservableObject {
             try fm.moveItem(at: audioURL(item), to: audio)
             for (old, suffix) in [(transcriptURL(item), ".transcript.txt"), (recapURL(item), ".recap.md")] where fm.fileExists(atPath: old.path) {
                 try fm.moveItem(at: old, to: Recordings.folder.appendingPathComponent(stem + suffix))
+            }
+            for (old, dest) in [(checkpointURL(for: id), checkpointURL(for: stem)),
+                                (checkpointAudioURL(for: id), checkpointAudioURL(for: stem))] where fm.fileExists(atPath: old.path) {
+                try? fm.removeItem(at: dest)
+                try? fm.moveItem(at: old, to: dest)
             }
         } catch {
             log.error("Couldn't rename \(id, privacy: .public): \(error.localizedDescription, privacy: .public)")

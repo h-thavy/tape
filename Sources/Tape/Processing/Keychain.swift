@@ -57,5 +57,9 @@ enum APIKeys {
         SecItemAdd(item as CFDictionary, nil)
     }
 
-    static var complete: Bool { Service.allCases.allSatisfy { get($0) != nil } }
+    /// Gemini alone handles both transcription and recaps by default; Anthropic is only required
+    /// when the user selects Claude as their recap provider in Settings.
+    static var complete: Bool {
+        Self.get(.gemini) != nil && (Settings.summaryProvider == .gemini || Self.get(.anthropic) != nil)
+    }
 }

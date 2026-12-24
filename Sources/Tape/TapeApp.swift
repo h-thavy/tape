@@ -41,6 +41,54 @@ enum Settings {
         get { UserDefaults.standard.bool(forKey: "autoRecord") }
         set { UserDefaults.standard.set(newValue, forKey: "autoRecord") }
     }
+    /// Gemini model used for transcription (default: gemini-helium).
+    static var transcriptionModel: String {
+        get {
+            ProcessingConfig.normalizedModel(
+                UserDefaults.standard.string(forKey: "transcriptionModel"),
+                fallback: ProcessingConfig.defaultTranscriptionModel
+            )
+        }
+        set {
+            UserDefaults.standard.set(
+                ProcessingConfig.normalizedModel(newValue, fallback: ProcessingConfig.defaultTranscriptionModel),
+                forKey: "transcriptionModel"
+            )
+        }
+    }
+    /// Recap provider: defaults to Gemini for new setups (no Anthropic key needed), while existing users who
+    /// already saved an Anthropic key stay on Claude until they switch in Settings.
+    @MainActor
+    static var summaryProvider: ProcessingConfig.SummaryProvider {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: "summaryProvider"),
+               let provider = ProcessingConfig.SummaryProvider(rawValue: raw) {
+                return provider
+            }
+            return APIKeys.get(.anthropic) != nil ? .anthropic : .gemini
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "summaryProvider") }
+    }
+    /// Recap model for the given provider (default: gemini-helium for Gemini, claude-opus-5-5 for Claude).
+    static func summaryModel(for provider: ProcessingConfig.SummaryProvider) -> String {
+        let key = provider == .anthropic ? "anthropicSummaryModel" : "geminiSummaryModel"
+        return ProcessingConfig.normalizedModel(
+            UserDefaults.standard.string(forKey: key),
+            fallback: ProcessingConfig.defaultSummaryModel(for: provider)
+        )
+    }
+    /// Recap model for the active provider.
+    @MainActor
+    static var summaryModel: String {
+        get { summaryModel(for: summaryProvider) }
+        set {
+            let key = summaryProvider == .anthropic ? "anthropicSummaryModel" : "geminiSummaryModel"
+            UserDefaults.standard.set(
+                ProcessingConfig.normalizedModel(newValue, fallback: ProcessingConfig.defaultSummaryModel(for: summaryProvider)),
+                forKey: key
+            )
+        }
+    }
 }
 
 @MainActor
@@ -79,7 +127,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Task {
                 let started = Date()
                 do {
-                    let text = try await Gemini(key: key).transcribe(URL(fileURLWithPath: audio), prompt: RecapPrompts.transcription) { [log] in log.notice("Test transcribe: \($0, privacy: .public)") }
+                    let text = try await Gemini(key: key).transcribe(
+                        URL(fileURLWithPath: audio),
+                        prompt: RecapPrompts.transcription,
+                        model: Settings.transcriptionModel
+                    ) { [log] in log.notice("Test transcribe: \($0, privacy: .public)") }
                     try text.write(toFile: out, atomically: true, encoding: .utf8)
                     self.log.notice("Test transcribe done in \(Int(Date().timeIntervalSince(started))) s")
                 } catch {
@@ -90,17 +142,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         // Test hook: TAPE_TEST_RECAP=<transcript> TAPE_TEST_OUT=<file> writes a recap of that transcript with
-        // Claude (its topic times on the last line) and quits, touching nothing else.
+        // the configured recap provider (its topic times on the last line) and quits, touching nothing else.
         if let path = ProcessInfo.processInfo.environment["TAPE_TEST_RECAP"],
-           let out = ProcessInfo.processInfo.environment["TAPE_TEST_OUT"], let key = APIKeys.get(.anthropic) {
+           let out = ProcessInfo.processInfo.environment["TAPE_TEST_OUT"] {
+            let provider = ProcessingConfig.selectSummaryProvider(
+                preferred: Settings.summaryProvider,
+                override: ProcessInfo.processInfo.environment["TAPE_SUMMARY_PROVIDER"]
+            )
+            let summaryModel = Settings.summaryModel(for: provider)
             Task {
                 let transcript = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
                 let file = URL(fileURLWithPath: path).lastPathComponent
-                let request = RecapPrompts.recapRequest(recording: String(file.dropLast(".transcript.txt".count)), date: "31 October 2026",
+                let stem = file.hasSuffix(".transcript.txt") ? String(file.dropLast(".transcript.txt".count)) : URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                let request = RecapPrompts.recapRequest(recording: stem, date: "31 October 2026",
                                                         seconds: Transcript(transcript, duration: 0).turns.last?.end ?? 0, app: "Google Meet",
                                                         transcriptFile: file, transcript: transcript)
                 do {
-                    let recap = try await Claude(key: key).recap(system: RecapPrompts.recapSystem, request: request)
+                    let recap: String
+                    switch provider {
+                    case .gemini:
+                        guard let key = APIKeys.get(.gemini) else { throw Gemini.Failure(message: "Missing Gemini API key.") }
+                        recap = try await Gemini(key: key).recap(system: RecapPrompts.recapSystem, request: request, model: summaryModel)
+                    case .anthropic:
+                        guard let key = APIKeys.get(.anthropic) else { throw Claude.Failure(message: "Missing Anthropic API key.") }
+                        recap = try await Claude(key: key).recap(system: RecapPrompts.recapSystem, request: request, model: summaryModel)
+                    }
                     try recap.write(toFile: out, atomically: true, encoding: .utf8)
                 } catch {
                     try? "FAILED: \(error.localizedDescription)".write(toFile: out, atomically: true, encoding: .utf8)

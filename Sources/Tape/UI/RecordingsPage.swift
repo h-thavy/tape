@@ -448,7 +448,8 @@ private struct Reader: View {
                 }
 
                 MeetingMap(player: player, transcript: transcript, topics: recap?.sections ?? [], duration: item.duration)
-                    .onAppear { player.load(Library.shared.audioURL(item)) }
+                    .onAppear { player.load(Library.shared.audioURL(item), duration: item.duration) }
+                    .onChange(of: item.duration) { player.updateDuration(item.duration) }
 
                 StatusBanner(item: item)
 
@@ -651,8 +652,10 @@ private struct RecordingName: View {
 /// What's happening to the recording, or what went wrong.
 private struct StatusBanner: View {
     let item: RecordingItem
+    @ObservedObject private var settings = SettingsModel.shared
 
     var body: some View {
+        let usesClaude = settings.summaryProvider == .anthropic
         switch item.status {
         case .ready:
             EmptyView()
@@ -660,12 +663,16 @@ private struct StatusBanner: View {
             banner(icon: AnyView(Spinner(size: 13, color: Theme.working)), text: item.detail ?? "Waiting…",
                    detail: item.status == .transcribing ? "Gemini is listening to the call. A long meeting takes a few minutes." : nil)
         case .waitingForKeys:
-            banner(icon: AnyView(Image(systemName: "key").foregroundStyle(Theme.ink2)), text: "Add your API keys to get the recap.", detail: nil) {
+            banner(icon: AnyView(Image(systemName: "key").foregroundStyle(Theme.ink2)),
+                   text: item.detail ?? (usesClaude ? "Add your Gemini and Anthropic API keys to get the recap." : "Add your Gemini API key to get the recap."),
+                   detail: nil) {
                 Button("Open Settings") { MainWindow.shared.page = .settings }.buttonStyle(.pillQuiet).controlSize(.small)
             }
         case .notProcessed:
             banner(icon: AnyView(Image(systemName: "sparkles").foregroundStyle(Theme.ink2)), text: "No recap yet",
-                   detail: "Gemini writes the transcript and Claude the recap, with your API keys (\(Self.estimate(item.duration))).") {
+                   detail: usesClaude
+                       ? "Gemini writes the transcript and Claude the recap, with your API keys (\(Self.estimate(item.duration, provider: .anthropic)))."
+                       : "Gemini writes the transcript and recap, with your API key (\(Self.estimate(item.duration, provider: .gemini))).") {
                 Button { Processor.shared.process(item.id) } label: { Label("Make recap", systemImage: "sparkles") }
                     .buttonStyle(.pill).controlSize(.small)
             }
@@ -678,11 +685,16 @@ private struct StatusBanner: View {
     }
 
     /// Roughly what a recap of this length uses: audio is about 32 tokens a second for Gemini; the transcript
-    /// Claude reads is about 3 tokens a second of talk.
-    static func estimate(_ seconds: Double) -> String {
+    /// the recap model reads is about 3 tokens a second of talk.
+    static func estimate(_ seconds: Double, provider: ProcessingConfig.SummaryProvider = .gemini) -> String {
         let minutes = max(1, Int((seconds / 60).rounded()))
         let audio = Int(seconds * 32 / 1000), text = Int(seconds * 3 / 1000)
-        return "\(minutes) min of audio: about \(max(1, audio))k tokens for Gemini, \(max(1, text))k for Claude"
+        switch provider {
+        case .gemini:
+            return "\(minutes) min of audio: about \(max(1, audio))k audio tokens + \(max(1, text))k recap tokens on Gemini"
+        case .anthropic:
+            return "\(minutes) min of audio: about \(max(1, audio))k tokens for Gemini, \(max(1, text))k for Claude"
+        }
     }
 
     private func banner(icon: AnyView, text: String, detail: String?,
@@ -716,36 +728,50 @@ final class AudioPlayer: ObservableObject {
     private var player: AVPlayer?
     private var observer: Any?
 
-    func load(_ url: URL) {
+    func load(_ url: URL, duration: Double = 0) {
+        stop()
+        updateDuration(duration)
         let player = AVPlayer(url: url)
         self.player = player
-        Task {
-            if let length = try? await AVURLAsset(url: url).load(.duration), length.isNumeric { duration = length.seconds }
+        if duration <= 0 {
+            Task {
+                if let length = try? await AVURLAsset(url: url).load(.duration), length.isNumeric, self.duration <= 0 {
+                    self.duration = length.seconds
+                }
+            }
         }
         observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.time = time.seconds
-                if let item = player.currentItem, item.duration.isNumeric { self.duration = item.duration.seconds }
+                if self.duration <= 0, let item = player.currentItem, item.duration.isNumeric {
+                    self.duration = item.duration.seconds
+                }
                 if self.playing, player.rate == 0 { self.playing = false }
             }
         }
     }
+
+    /// The library's decoded duration is authoritative; some containers (e.g. OGG) overstate their timeline.
+    func updateDuration(_ seconds: Double) { duration = seconds.isFinite ? max(0, seconds) : 0 }
 
     func toggle() {
         guard let player else { return }
         if playing {
             player.pause()
         } else {
-            if duration > 0, time >= duration - 0.25 { player.seek(to: .zero) }
+            let itemEnd = player.currentItem?.duration.isNumeric == true ? player.currentItem!.duration.seconds : 0
+            let effectiveEnd = (duration > 0 && itemEnd > 0) ? min(duration, itemEnd) : max(duration, itemEnd)
+            if effectiveEnd > 0, time >= effectiveEnd - 0.25 { player.seek(to: .zero) }
             player.play()
         }
         playing.toggle()
     }
 
     func seek(to seconds: Double, play: Bool = false) {
-        player?.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        time = max(0, seconds)
+        let target = duration > 0 ? min(duration, max(0, seconds)) : max(0, seconds)
+        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        time = target
         if play, !playing { toggle() }
     }
 
@@ -769,7 +795,7 @@ private struct MeetingMap: View {
     let duration: Double
     @State private var scrubbing: Double?
 
-    private var total: Double { max(player.duration, duration, transcript?.turns.last?.end ?? 0, 1) }
+    private var total: Double { max(duration > 0 ? duration : player.duration, 1) }
     private var now: Double { scrubbing ?? player.time }
 
     var body: some View {

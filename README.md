@@ -1,7 +1,8 @@
 # Tape
 
 Records your calls on a Mac and turns each one into a meeting recap: Gemini writes the transcript
-(Khmer and English as spoken), Claude writes the recap. No account, no sign-in: you add your own API keys.
+(Khmer and English as spoken) and recap out of the box, or switch recaps to Claude in Settings. No account,
+no sign-in: you add your own API keys.
 
 ## Install
 
@@ -11,8 +12,9 @@ Paste this into Terminal:
 curl -fsSL https://raw.githubusercontent.com/h-thavy/tape/main/scripts/install.sh | bash
 ```
 
-Then open **Settings** in Tape and add a [Gemini API key](https://aistudio.google.com/apikey) and an
-[Anthropic API key](https://console.anthropic.com/settings/keys). Needs macOS 14.2 or later on Apple Silicon.
+Then open **Settings** in Tape and add a [Gemini API key](https://aistudio.google.com/apikey) (handles both
+transcription and recaps by default; an [Anthropic API key](https://console.anthropic.com/settings/keys) is
+optional if you switch Recap provider to Claude). Needs macOS 14.2 or later on Apple Silicon.
 
 <details>
 <summary><b>Uninstall</b></summary>
@@ -40,13 +42,14 @@ curl -fsSL https://raw.githubusercontent.com/h-thavy/tape/main/scripts/install.s
   ends, trimmed to where the call left the microphone.
 - **Writes the recap when you ask.** Press *Make recap* on a recording (or on the "Recording saved" card, or
   for several at once) and it goes to Gemini, converted first to 16 kHz mono (what Gemini works from; about a
-  third of the upload) (`gemini-3.8-flash`, the best at Khmer mixed with
-  English) for a timestamped transcript, then to Claude (Claude Opus 5.5) for the recap: what the meeting was,
-  one section per topic with the decisions, details and open questions, and the next steps. Recordings over
-  12 minutes go to Gemini in 10-minute parts (it fails on long audio in one go), with the speaker labels
-  carried from one part to the next. When Gemini 3.8 Flash won't transcribe a part (it stops on some recordings
-  again and again), Gemini 3.5 Flash gets the same upload; a stretch that still fails is split smaller, and
-  only what fails at under a minute is left as a marked gap, so one bad stretch never costs the recording. Both are saved next to the
+  third of the upload) (`gemini-helium` by default, configurable in Settings) for a timestamped transcript,
+  then to Gemini (`gemini-helium` by default) or Claude (`claude-opus-5-5`, optional in Settings) for the
+  recap: what the meeting was, one section per topic with the decisions, details and open questions, and the
+  next steps. Recordings over 6 minutes go to Gemini in 5-minute parts: part 1 establishes speaker labels,
+  then up to 3 parts run in parallel with per-part checkpoints so a failure resumes without repeating
+  completed work. When the primary model won't transcribe a part, Gemini 3.5 Flash gets the same upload; a
+  stretch that still fails is split smaller, and only what fails at under a minute is left as a marked gap,
+  so one bad stretch never costs the recording. Both are saved next to the
   recording and shown in the app. The recap opens with **សង្ខេប**, 2 to 4 key points in Khmer, then the
   detailed recap in English; in the app, a map of the meeting shows who spoke when and where each topic
   starts (click to play from there). Recaps use your keys' credits, so none is made until you ask, unless
@@ -99,9 +102,11 @@ meeting map is adjustable with VoiceOver (15 s steps), and animations stop under
 
 ## Privacy
 
-Recordings, transcripts and recaps stay in `~/Documents/Tape`. A recording is sent to Google (Gemini) and its
-transcript to Anthropic (Claude) only to make the recap, with your keys; the uploaded audio is deleted from
-Google right after. The keys are kept in the macOS Keychain.
+Recordings, transcripts and recaps stay in `~/Documents/Tape`. Audio is sent to Google (Gemini) for
+transcription, and the transcript goes to Google or Anthropic depending on your recap provider in Settings,
+using your keys; uploaded audio is deleted from Google right after. Temporary transcription checkpoints live
+under `~/Library/Application Support/Tape/Transcription` while unfinished and are removed once the full
+transcript is saved (or if the recording is deleted). The keys are kept in the macOS Keychain.
 
 ## Build from source
 
