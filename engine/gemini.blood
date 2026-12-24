@@ -2,8 +2,9 @@ namespace tape_engine
 
 pub const DEFAULT_GEMINI_MODEL: str = "gemini-4-helium"
 pub const DEFAULT_FALLBACK_MODEL: str = "gemini-3.5-flash"
+pub const DEFAULT_GEMINI_SUMMARY_MODEL: str = "gemini-3.5-flash"
 pub const DEFAULT_THINKING_LEVEL: str = "off"
-pub const DEFAULT_CHUNK_SECONDS: f64 = 180.0
+pub const DEFAULT_CHUNK_SECONDS: f64 = 90.0
 pub const SMALLEST_SEGMENT_SECS: f64 = 45.0
 
 pub fn ascii_lower(s: str) -> str {
@@ -475,7 +476,7 @@ pub fn transcribe_recording(
             reqs.push(move req)
         }
 
-        let results = http.Client.execute_all(reqs, 6)
+        let results = http.Client.execute_all(reqs, 8)
         let parts_out: Vec<str> = []
         for i in 0..count {
             let offset_secs = starts[i].to_f64() / info.byte_rate.to_f64()
@@ -548,7 +549,7 @@ pub fn gemini_summarize(
     std.json.push_str(mut out, system_prompt)
     out.push_str("}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":")
     std.json.push_str(mut out, request_text)
-    out.push_str("}]}],\"generationConfig\":{\"temperature\":0.2,\"maxOutputTokens\":65536,\"thinkingConfig\":{\"thinkingLevel\":\"low\"}}}")
+    out.push_str("}]}],\"generationConfig\":{\"temperature\":0.2,\"maxOutputTokens\":65536,\"thinkingConfig\":{\"thinkingBudget\":0}}}")
     let payload_bytes = std.bytes.Bytes.into_vec(move out)
 
     let last_err = EngineError { message: "Gemini recap failed", retryable: true }

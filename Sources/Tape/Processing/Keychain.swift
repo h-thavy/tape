@@ -57,9 +57,9 @@ enum APIKeys {
         SecItemAdd(item as CFDictionary, nil)
     }
 
-    /// When the Blood processing engine is bundled, Gemini alone can handle both transcription and recaps;
-    /// otherwise both Gemini and Anthropic keys are required.
+    /// Gemini alone handles both transcription and recaps by default; Anthropic is only required
+    /// when the user explicitly selects Claude as their recap provider in Settings.
     static var complete: Bool {
-        Self.get(.gemini) != nil && (BloodEngine.isAvailable || Self.get(.anthropic) != nil)
+        Self.get(.gemini) != nil && (Settings.summaryProvider == .gemini || Self.get(.anthropic) != nil)
     }
 }

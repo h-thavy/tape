@@ -39,21 +39,35 @@ final class Processor {
         let bloodEngine = BloodEngine.locate()
         let geminiKey = APIKeys.get(.gemini)
         let anthropicKey = APIKeys.get(.anthropic)
+        let summaryProvider = BloodEngineProtocol.selectSummaryProvider(
+            preferred: Settings.summaryProvider,
+            override: ProcessInfo.processInfo.environment["TAPE_SUMMARY_PROVIDER"]
+        )
+        let sttModel = Settings.transcriptionModel
+        let summaryModel = Settings.summaryModel
 
         guard let geminiKey else {
-            markWaitingForKeys(message: bloodEngine != nil
-                ? "Add your Gemini API key in Settings to get the recap."
-                : "Add your Gemini and Anthropic API keys in Settings to get the recap.")
+            markWaitingForKeys(message: summaryProvider == .anthropic
+                ? "Add your Gemini and Anthropic API keys in Settings to get the recap."
+                : "Add your Gemini API key in Settings to get the recap.")
             return
         }
-        if bloodEngine == nil && anthropicKey == nil {
-            markWaitingForKeys(message: "Add your Gemini and Anthropic API keys in Settings to get the recap.")
+        if summaryProvider == .anthropic && anthropicKey == nil {
+            markWaitingForKeys(message: "Add your Anthropic API key in Settings, or switch Recap provider to Gemini.")
             return
         }
 
         running = true
         Task {
-            await run(next, geminiKey: geminiKey, anthropicKey: anthropicKey, bloodEngine: bloodEngine)
+            await run(
+                next,
+                geminiKey: geminiKey,
+                anthropicKey: anthropicKey,
+                sttModel: sttModel,
+                summaryProvider: summaryProvider,
+                summaryModel: summaryModel,
+                bloodEngine: bloodEngine
+            )
             running = false
             runNext()
         }
@@ -68,7 +82,15 @@ final class Processor {
         }
     }
 
-    private func run(_ item: RecordingItem, geminiKey: String, anthropicKey: String?, bloodEngine: BloodEngine?) async {
+    private func run(
+        _ item: RecordingItem,
+        geminiKey: String,
+        anthropicKey: String?,
+        sttModel: String,
+        summaryProvider: BloodEngineProtocol.SummaryProvider,
+        summaryModel: String,
+        bloodEngine: BloodEngine?
+    ) async {
         let id = item.id
         let started = Date()
         do {
@@ -77,13 +99,18 @@ final class Processor {
                 library.update(id) { $0.status = .transcribing; $0.detail = "Preparing the audio…" }
                 let text: String
                 if let bloodEngine {
-                    log.notice("Transcribing \(id, privacy: .public) with Blood engine (tape-engine)")
-                    text = try await bloodEngine.transcribe(library.audioURL(item), prompt: RecapPrompts.transcription, geminiKey: geminiKey) { message in
+                    log.notice("Transcribing \(id, privacy: .public) with Blood engine (\(sttModel, privacy: .public))")
+                    text = try await bloodEngine.transcribe(
+                        library.audioURL(item),
+                        prompt: RecapPrompts.transcription,
+                        model: sttModel,
+                        geminiKey: geminiKey
+                    ) { message in
                         Task { @MainActor in self.library.update(id) { $0.detail = message } }
                     }
                 } else {
                     let gemini = Gemini(key: geminiKey)
-                    text = try await gemini.transcribe(library.audioURL(item), prompt: RecapPrompts.transcription) { message in
+                    text = try await gemini.transcribe(library.audioURL(item), prompt: RecapPrompts.transcription, model: sttModel) { message in
                         Task { @MainActor in self.library.update(id) { $0.detail = message } }
                     }
                 }
@@ -101,33 +128,37 @@ final class Processor {
             // The topic times are kept beside the recap, so the .md is only the recap.
             let rawRecap: String
             if let bloodEngine {
-                let provider = BloodEngineProtocol.selectSummaryProvider(
-                    hasAnthropicKey: anthropicKey != nil,
-                    override: ProcessInfo.processInfo.environment["TAPE_SUMMARY_PROVIDER"]
-                )
                 let summaryKey: String
-                switch provider {
+                switch summaryProvider {
                 case .anthropic:
                     guard let anthropicKey else {
-                        throw BloodEngine.Failure(message: "Add your Anthropic API key in Settings, or unset TAPE_SUMMARY_PROVIDER.")
+                        throw BloodEngine.Failure(message: "Add your Anthropic API key in Settings, or switch Recap provider to Gemini.")
                     }
                     summaryKey = anthropicKey
                 case .gemini:
                     summaryKey = geminiKey
                 }
-                log.notice("Summarizing \(id, privacy: .public) with Blood engine (\(provider.rawValue, privacy: .public))")
+                log.notice("Summarizing \(id, privacy: .public) with Blood engine (\(summaryProvider.rawValue, privacy: .public) / \(summaryModel, privacy: .public))")
                 rawRecap = try await bloodEngine.summarize(
                     system: RecapPrompts.recapSystem,
                     request: request,
-                    provider: provider,
+                    provider: summaryProvider,
+                    model: summaryModel,
                     apiKey: summaryKey
                 ) { message in
                     Task { @MainActor in self.library.update(id) { $0.detail = message } }
                 }
-            } else if let anthropicKey {
-                rawRecap = try await Claude(key: anthropicKey).recap(system: RecapPrompts.recapSystem, request: request)
             } else {
-                throw BloodEngine.Failure(message: "Add your Anthropic API key in Settings to write the recap.")
+                switch summaryProvider {
+                case .gemini:
+                    log.notice("Summarizing \(id, privacy: .public) with Gemini (\(summaryModel, privacy: .public))")
+                    rawRecap = try await Gemini(key: geminiKey).recap(system: RecapPrompts.recapSystem, request: request, model: summaryModel)
+                case .anthropic:
+                    guard let anthropicKey else {
+                        throw BloodEngine.Failure(message: "Add your Anthropic API key in Settings, or switch Recap provider to Gemini.")
+                    }
+                    rawRecap = try await Claude(key: anthropicKey).recap(system: RecapPrompts.recapSystem, request: request, model: summaryModel)
+                }
             }
             let (reply, times) = RecapFormat.splitTopicTimes(rawRecap)
             let recap = RecapFormat.flattened(reply)

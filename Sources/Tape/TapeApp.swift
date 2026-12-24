@@ -41,6 +41,49 @@ enum Settings {
         get { UserDefaults.standard.bool(forKey: "autoRecord") }
         set { UserDefaults.standard.set(newValue, forKey: "autoRecord") }
     }
+    /// Gemini model used for transcription (default: gemini-4-helium).
+    static var transcriptionModel: String {
+        get {
+            BloodEngineProtocol.normalizedModel(
+                UserDefaults.standard.string(forKey: "transcriptionModel"),
+                fallback: BloodEngineProtocol.defaultTranscriptionModel
+            )
+        }
+        set {
+            UserDefaults.standard.set(
+                BloodEngineProtocol.normalizedModel(newValue, fallback: BloodEngineProtocol.defaultTranscriptionModel),
+                forKey: "transcriptionModel"
+            )
+        }
+    }
+    /// Summary provider: Gemini by default (no Anthropic key needed), or Claude (Anthropic).
+    static var summaryProvider: BloodEngineProtocol.SummaryProvider {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: "summaryProvider"),
+               let provider = BloodEngineProtocol.SummaryProvider(rawValue: raw) {
+                return provider
+            }
+            return .gemini
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "summaryProvider") }
+    }
+    /// Summary model for the active provider (default: gemini-3.5-flash for Gemini, claude-opus-5-5 for Claude).
+    static var summaryModel: String {
+        get {
+            let key = summaryProvider == .anthropic ? "anthropicSummaryModel" : "geminiSummaryModel"
+            return BloodEngineProtocol.normalizedModel(
+                UserDefaults.standard.string(forKey: key),
+                fallback: BloodEngineProtocol.defaultSummaryModel(for: summaryProvider)
+            )
+        }
+        set {
+            let key = summaryProvider == .anthropic ? "anthropicSummaryModel" : "geminiSummaryModel"
+            UserDefaults.standard.set(
+                BloodEngineProtocol.normalizedModel(newValue, fallback: BloodEngineProtocol.defaultSummaryModel(for: summaryProvider)),
+                forKey: key
+            )
+        }
+    }
 }
 
 @MainActor

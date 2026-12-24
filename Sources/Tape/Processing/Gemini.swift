@@ -3,13 +3,12 @@ import Foundation
 import TapeCore
 import os
 
-/// Transcribes a recording with Gemini (`gemini-3.8-flash`, which handles Khmer mixed with English best, and
-/// `gemini-3.5-flash` for what it won't take): the audio goes up through the Files API as 16 kHz mono, in
-/// 10-minute parts when it's long, each transcribed with generateContent, and the uploads are deleted afterwards.
+/// Transcribes a recording with Gemini (`gemini-4-helium` by default, with `gemini-3.5-flash` fallback)
+/// and can also write meeting recaps directly with Gemini when no Claude key is used.
 struct Gemini {
-    static let model = "gemini-3.8-flash"
-    /// For what 3.8 won't transcribe.
-    static let fallbackModel = "gemini-3.5-flash"
+    static let model = BloodEngineProtocol.defaultTranscriptionModel
+    /// For what the primary model won't transcribe.
+    static let fallbackModel = BloodEngineProtocol.defaultFallbackModel
     private static let base = URL(string: "https://generativelanguage.googleapis.com")!
 
     let key: String
@@ -26,7 +25,7 @@ struct Gemini {
     /// processing your request", every time, on a 32-minute call).
     static let partLength: Double = 10 * 60
 
-    func transcribe(_ original: URL, prompt: String, progress: @escaping (String) -> Void) async throws -> String {
+    func transcribe(_ original: URL, prompt: String, model: String = Gemini.model, progress: @escaping (String) -> Void) async throws -> String {
         // Sent as Gemini hears it: 16 kHz mono (it reduces audio to that itself), about a third of the size.
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tape-gemini-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -51,7 +50,7 @@ struct Gemini {
             // The end of the part before, so the same voices keep the same labels.
             let previous = transcript.last.map(Self.tail)
             let text = try await span(of: audio, from: start, length: length, whole: count == 1,
-                                      part: count > 1 ? (index + 1, count) : nil, previous: previous, in: folder) { message in
+                                      part: count > 1 ? (index + 1, count) : nil, previous: previous, model: model, in: folder) { message in
                 progress(count == 1 ? message : "Part \(index + 1) of \(count): \(message.lowercased())")
             }
             transcript.append(text)
@@ -76,7 +75,7 @@ struct Gemini {
     /// its own, down to `smallest`, where what still fails is marked as a gap. One bad stretch never costs the
     /// whole recording.
     private func span(of audio: URL, from start: Double, length: Double, whole: Bool, part: (Int, Int)? = nil,
-                      previous: String?, in folder: URL, progress: @escaping (String) -> Void) async throws -> String {
+                      previous: String?, model: String = Gemini.model, in folder: URL, progress: @escaping (String) -> Void) async throws -> String {
         let file: URL
         if whole {
             file = audio
@@ -89,7 +88,7 @@ struct Gemini {
                 ?? RecapPrompts.transcription(continuing: previous)
         do {
             let text = try await withRetry(tries: length > 2 * Self.smallest ? 2 : 3) {
-                let raw = try await transcribeFile(file, prompt: prompt, progress: progress)
+                let raw = try await transcribeFile(file, prompt: prompt, model: model, progress: progress)
                 guard !whole else { return raw }
                 // An answer without timed lines would otherwise be dropped whole, losing the stretch unnoticed.
                 let cleaned = Transcript.cleanedPart(raw)
@@ -109,9 +108,9 @@ struct Gemini {
             log.notice("Splitting \(Transcript.stamp(start), privacy: .public)–\(Transcript.stamp(end), privacy: .public) in two")
             progress("Retrying in smaller pieces…")
             let half = (length / 2).rounded()
-            let first = try await span(of: audio, from: start, length: half, whole: false, previous: previous, in: folder, progress: progress)
+            let first = try await span(of: audio, from: start, length: half, whole: false, previous: previous, model: model, in: folder, progress: progress)
             let second = try await span(of: audio, from: start + half, length: length - half, whole: false,
-                                        previous: Self.tail(first), in: folder, progress: progress)
+                                        previous: Self.tail(first), model: model, in: folder, progress: progress)
             return first + "\n\n" + second
         }
     }
@@ -121,19 +120,16 @@ struct Gemini {
         text.components(separatedBy: "\n").filter { !$0.isEmpty && !$0.contains(gapMark) }.suffix(12).joined(separator: "\n")
     }
 
-    private func transcribeFile(_ audio: URL, prompt: String, progress: @escaping (String) -> Void) async throws -> String {
+    private func transcribeFile(_ audio: URL, prompt: String, model: String = Gemini.model, progress: @escaping (String) -> Void) async throws -> String {
         progress("Uploading…")
         let file = try await upload(audio)
         defer { Task { try? await delete(file.name) } }
         try await waitUntilActive(file.name)
         progress("Transcribing…")
-        // Gemini 3.8 Flash stops on some recordings again and again (no text, finish reason OTHER; from the
-        // Interactions API "There was a problem processing your request"); on the same stretches Gemini 3.5 Flash
-        // gave a full transcript three times in three. So it gets the same upload when 3.8 fails.
         do {
-            return try await generate(prompt: prompt, fileURI: file.uri, mimeType: file.mimeType)
-        } catch let failure as Failure where failure.retryable {
-            log.notice("\(Self.model, privacy: .public) failed (\(failure.message, privacy: .public)); trying \(Self.fallbackModel, privacy: .public)")
+            return try await generate(prompt: prompt, fileURI: file.uri, mimeType: file.mimeType, model: model)
+        } catch let failure as Failure where failure.retryable && model != Self.fallbackModel {
+            log.notice("\(model, privacy: .public) failed (\(failure.message, privacy: .public)); trying \(Self.fallbackModel, privacy: .public)")
             do {
                 let text = try await generate(prompt: prompt, fileURI: file.uri, mimeType: file.mimeType, model: Self.fallbackModel)
                 log.notice("\(Self.fallbackModel, privacy: .public) transcribed it")
@@ -145,11 +141,33 @@ struct Gemini {
         }
     }
 
-    /// Thinking can be set low on the general models; the transcription model takes no thinking setting.
+    /// Thinking is disabled (`thinkingBudget: 0`) for fast, low-latency transcription; transcription-only models take no thinking setting.
     static func generationConfig(for model: String) -> [String: Any] {
-        var config: [String: Any] = ["maxOutputTokens": 65_536, "responseMimeType": "text/plain"]
-        if !model.contains("transcribe") { config["thinkingConfig"] = ["thinkingLevel": "low"] }
+        var config: [String: Any] = ["temperature": 0, "maxOutputTokens": 65_536, "responseMimeType": "text/plain"]
+        if !model.contains("transcribe") { config["thinkingConfig"] = ["thinkingBudget": 0] }
         return config
+    }
+
+    /// Writes a meeting recap directly with Gemini (no Anthropic key required).
+    func recap(system: String, request text: String, model: String = BloodEngineProtocol.defaultGeminiSummaryModel) async throws -> String {
+        var genConfig: [String: Any] = ["temperature": 0.2, "maxOutputTokens": 65_536]
+        if !model.contains("transcribe") { genConfig["thinkingConfig"] = ["thinkingBudget": 0] }
+        let body: [String: Any] = [
+            "systemInstruction": ["parts": [["text": system]]],
+            "contents": [["role": "user", "parts": [["text": text]]]],
+            "generationConfig": genConfig,
+        ]
+        var call = request("v1beta/models/\(model):generateContent", method: "POST", timeout: 600)
+        call.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        call.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, _) = try await send(call)
+        let json = try parse(data)
+        let candidate = (json["candidates"] as? [[String: Any]])?.first
+        let parts = ((candidate?["content"] as? [String: Any])?["parts"] as? [[String: Any]]) ?? []
+        let reply = parts.filter { ($0["thought"] as? Bool) != true }.compactMap { $0["text"] as? String }.joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reply.isEmpty else { throw Failure(message: "Gemini's recap reply was empty.", retryable: true) }
+        return reply
     }
 
     /// The transcript through generateContent: one request that waits for the answer (up to 20 minutes).

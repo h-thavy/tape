@@ -70,6 +70,10 @@ pub fn sniff_direct_audio_mime(bytes: [u8]) -> Option<str> {
     if eq4(bytes, 0, 102, 76, 97, 67) {
         return .Some("audio/flac")
     }
+    // MP4 / M4A container ("....ftyp" — Tape's native recording format!)
+    if eq4(bytes, 4, 102, 116, 121, 112) {
+        return .Some("audio/mp4")
+    }
     if bytes[0] == 73 && bytes[1] == 68 && bytes[2] == 51 {
         return .Some("audio/mpeg")
     }

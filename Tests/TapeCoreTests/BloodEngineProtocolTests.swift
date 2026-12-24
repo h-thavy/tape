@@ -9,11 +9,17 @@ final class BloodEngineProtocolTests: XCTestCase {
         XCTAssertNil(BloodEngineProtocol.parseProgressLine("some diagnostic line"))
     }
 
-    func testSelectSummaryProviderHonorsOverrideAndFallback() {
-        XCTAssertEqual(BloodEngineProtocol.selectSummaryProvider(hasAnthropicKey: true), .anthropic)
-        XCTAssertEqual(BloodEngineProtocol.selectSummaryProvider(hasAnthropicKey: false), .gemini)
-        XCTAssertEqual(BloodEngineProtocol.selectSummaryProvider(hasAnthropicKey: true, override: "gemini"), .gemini)
-        XCTAssertEqual(BloodEngineProtocol.selectSummaryProvider(hasAnthropicKey: false, override: "claude"), .anthropic)
+    func testSelectSummaryProviderDefaultsToGeminiAndHonorsOverride() {
+        XCTAssertEqual(BloodEngineProtocol.selectSummaryProvider(), .gemini)
+        XCTAssertEqual(BloodEngineProtocol.selectSummaryProvider(preferred: .anthropic), .anthropic)
+        XCTAssertEqual(BloodEngineProtocol.selectSummaryProvider(preferred: .anthropic, override: "gemini"), .gemini)
+        XCTAssertEqual(BloodEngineProtocol.selectSummaryProvider(preferred: .gemini, override: "claude"), .anthropic)
+    }
+
+    func testNormalizedModelFallsBackOnBlank() {
+        XCTAssertEqual(BloodEngineProtocol.normalizedModel("  gemini-4-neon  ", fallback: "gemini-3.5-flash"), "gemini-4-neon")
+        XCTAssertEqual(BloodEngineProtocol.normalizedModel("   ", fallback: "gemini-4-helium"), "gemini-4-helium")
+        XCTAssertEqual(BloodEngineProtocol.normalizedModel(nil, fallback: "gemini-4-helium"), "gemini-4-helium")
     }
 
     func testTranscribeAndSummarizeArguments() {
@@ -23,10 +29,9 @@ final class BloodEngineProtocolTests: XCTestCase {
             outputPath: "/tmp/out.txt"
         )
         XCTAssertEqual(tArgs.first, "transcribe")
-        XCTAssertTrue(tArgs.contains("--model"))
         XCTAssertTrue(tArgs.contains("gemini-4-helium"))
-        XCTAssertTrue(tArgs.contains("--fallback-model"))
         XCTAssertTrue(tArgs.contains("gemini-3.5-flash"))
+        XCTAssertTrue(tArgs.contains("90"))
 
         let sArgs = BloodEngineProtocol.summarizeArguments(
             systemFilePath: "/tmp/sys.txt",
@@ -36,6 +41,15 @@ final class BloodEngineProtocolTests: XCTestCase {
         )
         XCTAssertEqual(sArgs.first, "summarize")
         XCTAssertTrue(sArgs.contains("gemini"))
-        XCTAssertTrue(sArgs.contains("gemini-4-helium"))
+        XCTAssertTrue(sArgs.contains("gemini-3.5-flash"))
+
+        let customArgs = BloodEngineProtocol.summarizeArguments(
+            systemFilePath: "/tmp/sys.txt",
+            requestFilePath: "/tmp/req.txt",
+            outputPath: "/tmp/recap.md",
+            provider: .gemini,
+            model: "gemini-4-helium"
+        )
+        XCTAssertTrue(customArgs.contains("gemini-4-helium"))
     }
 }

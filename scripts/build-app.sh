@@ -40,7 +40,22 @@ fi
 ENGINE_BIN=""
 if [[ -n "$BLOOD_BIN" && -f "engine/package.blood" ]]; then
   echo "Building Blood processing engine (tape-engine)..."
-  (cd engine && "$BLOOD_BIN" build tape_engine.main --release --opt 3 --lto full -o ./tape-engine)
+  PROFDATA_TOOL=""
+  if command -v xcrun >/dev/null 2>&1 && xcrun --find llvm-profdata >/dev/null 2>&1; then
+    PROFDATA_TOOL="$(xcrun --find llvm-profdata)"
+  elif command -v llvm-profdata >/dev/null 2>&1; then
+    PROFDATA_TOOL="$(command -v llvm-profdata)"
+  fi
+  if [[ -n "$PROFDATA_TOOL" ]]; then
+    PGO_DIR="$(mktemp -d)"
+    (cd engine && "$BLOOD_BIN" build tape_engine.main --release --opt 3 --pgo "generate=$PGO_DIR" -o "$PGO_DIR/tape-engine-pgo")
+    "$PGO_DIR/tape-engine-pgo" --bench >/dev/null
+    "$PROFDATA_TOOL" merge -output="$PGO_DIR/tape-engine.profdata" "$PGO_DIR"/*.profraw
+    (cd engine && "$BLOOD_BIN" build tape_engine.main --release --opt 3 --lto full --pgo "use=$PGO_DIR/tape-engine.profdata" -o ./tape-engine)
+    rm -rf "$PGO_DIR"
+  else
+    (cd engine && "$BLOOD_BIN" build tape_engine.main --release --opt 3 --lto full -o ./tape-engine)
+  fi
   ENGINE_BIN="engine/tape-engine"
 else
   echo "Note: Blood compiler not found; Tape.app will use the Swift processing fallback."

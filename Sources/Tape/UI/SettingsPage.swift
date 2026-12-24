@@ -1,6 +1,7 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+import TapeCore
 
 /// The window's colour scheme: light by default (as in Onword), with dark or the system's as options.
 enum Appearance: String, CaseIterable, Identifiable {
@@ -31,6 +32,16 @@ final class SettingsModel: ObservableObject {
     @Published var askOnCalls = Settings.askOnCalls { didSet { Settings.askOnCalls = askOnCalls } }
     @Published var autoRecord = Settings.autoRecord { didSet { Settings.autoRecord = autoRecord } }
     @Published var autoRecap = Settings.autoRecap { didSet { Settings.autoRecap = autoRecap } }
+    @Published var transcriptionModel = Settings.transcriptionModel { didSet { Settings.transcriptionModel = transcriptionModel } }
+    @Published var summaryProvider = Settings.summaryProvider {
+        didSet {
+            Settings.summaryProvider = summaryProvider
+            summaryModel = Settings.summaryModel
+            hasKeys = APIKeys.complete
+            if hasKeys { Processor.shared.resume() }
+        }
+    }
+    @Published var summaryModel = Settings.summaryModel { didSet { Settings.summaryModel = summaryModel } }
     @Published var chime = Settings.chime { didSet { Settings.chime = chime } }
     @Published var appearance = Appearance.current {
         didSet {
@@ -65,19 +76,44 @@ struct SettingsPage: View {
 
             section("Recaps") {
                 SettingsCard {
-                    KeyRow(service: .gemini, detail: BloodEngine.isAvailable
-                        ? "Listens to the call and writes the transcript via the Blood engine (Gemini 4 Helium; also writes recaps if no Anthropic key is set)."
-                        : "Listens to the call and writes the transcript, Khmer and English as spoken (Gemini 3.8 Flash).")
-                    KeyRow(service: .anthropic, detail: BloodEngine.isAvailable
-                        ? "Optional: writes the recap from the transcript with Claude Opus 5.5 (otherwise Gemini writes it)."
-                        : "Writes the recap from the transcript (Claude Opus 5.5).")
+                    KeyRow(service: .gemini, detail: "Handles transcription and Gemini recaps (default: Gemini 4 Helium + Gemini 3.5 Flash).")
+                    ModelPickerRow(
+                        title: "Transcription model",
+                        detail: "Gemini model used to transcribe recordings. Pick a preset or enter any model ID.",
+                        presets: BloodEngineProtocol.transcriptionModelPresets,
+                        selection: $settings.transcriptionModel
+                    )
+                    SettingsRow(
+                        title: "Recap provider",
+                        detail: "Gemini writes recaps using your Gemini key alone. Switch to Claude if you prefer Anthropic."
+                    ) {
+                        Picker("Recap provider", selection: $settings.summaryProvider) {
+                            ForEach(BloodEngineProtocol.SummaryProvider.allCases, id: \.self) { provider in
+                                Text(provider.displayName).tag(provider)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 170)
+                    }
+                    ModelPickerRow(
+                        title: "Recap model",
+                        detail: "Model used to write the meeting recap and Khmer summary. Pick a preset or enter any model ID.",
+                        presets: settings.summaryProvider == .anthropic
+                            ? BloodEngineProtocol.anthropicSummaryModelPresets
+                            : BloodEngineProtocol.geminiSummaryModelPresets,
+                        selection: $settings.summaryModel
+                    )
+                    KeyRow(service: .anthropic, detail: settings.summaryProvider == .anthropic
+                        ? "Required while Recap provider is set to Claude."
+                        : "Optional: only needed if you switch Recap provider to Claude.")
                     SettingsRow(title: "Make recaps automatically",
                                 detail: "Off: a recording waits until you press Make recap, so credits are only used for the calls you want recapped.",
                                 last: true) {
                         Toggle("Make recaps automatically", isOn: $settings.autoRecap).toggleStyle(.switch).labelsHidden()
                     }
                 }
-                Text("Keys stay in your Mac's Keychain. Recordings are sent to Google and Anthropic only to make their transcript and recap.")
+                Text("Keys stay in your Mac's Keychain. Recordings are sent only to the provider you choose above.")
                     .font(Theme.sans(12.5)).foregroundStyle(Theme.ink3)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -191,6 +227,43 @@ private struct UpdateRow: View {
 }
 
 /// An API key: shown masked once saved, with Change / Remove; a field and Save while it's being entered.
+private struct ModelPickerRow: View {
+    let title: String
+    let detail: String
+    let presets: [String]
+    @Binding var selection: String
+    var last = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(Theme.sans(14, .medium)).foregroundStyle(Theme.ink)
+                    Text(detail).font(Theme.sans(12.5)).foregroundStyle(Theme.ink3).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Menu {
+                    ForEach(presets, id: \.self) { model in
+                        Button(model) { selection = model }
+                    }
+                } label: {
+                    Text("Presets").font(Theme.sans(12.5, .medium))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            TextField("Model ID", text: $selection)
+                .textFieldStyle(.roundedBorder)
+                .font(Theme.mono(12.5))
+                .accessibilityLabel(title)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .overlay(alignment: .bottom) {
+            if !last { Rectangle().fill(Theme.line).frame(height: 1).padding(.leading, 16) }
+        }
+    }
+}
+
 private struct KeyRow: View {
     let service: APIKeys.Service
     let detail: String

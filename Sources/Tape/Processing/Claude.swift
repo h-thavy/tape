@@ -17,9 +17,9 @@ struct Claude {
         var errorDescription: String? { message }
     }
 
-    func recap(system: String, request text: String) async throws -> String {
+    func recap(system: String, request text: String, model: String = Claude.model) async throws -> String {
         let body: [String: Any] = [
-            "model": Self.model,
+            "model": model,
             "max_tokens": 64_000,
             "stream": true,
             "thinking": ["type": "adaptive"],

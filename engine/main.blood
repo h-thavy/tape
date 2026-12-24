@@ -41,6 +41,93 @@ priv fn write_output(path: str, content: str) needs { std.sys.Fs } fails { Engin
     }
 }
 
+pub fn audio_cache_key(model: str, raw: [u8]) -> str {
+    let digest = std.hash.blake3(raw)
+    let hex = std.enc.hex_32(digest)
+    "$model:$hex"
+}
+
+priv fn cache_file_path(cache_dir: str, key: str) -> str {
+    let safe = key.replace(":", "_").replace("/", "_")
+    std.path.join(cache_dir, "$safe.txt")
+}
+
+priv fn resolve_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TAPE_ENGINE_CACHE_DIR") is .Some(v) {
+        if !v.trim().is_empty() {
+            return v.trim()
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, ".local/state/tape-engine/cache")
+        }
+    }
+    ""
+}
+
+priv fn run_local_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let m4a = Vec.with_capacity<u8>(131072)
+    m4a.push(0)
+    m4a.push(0)
+    m4a.push(0)
+    m4a.push(24)
+    m4a.push(102)
+    m4a.push(116)
+    m4a.push(121)
+    m4a.push(112)
+    for i in 8..131072 {
+        m4a.push((i % 251).to_u8())
+    }
+    let t0 = std.sys.Clock.now()
+    let h_acc: u64 = 0
+    for _ in 0..400 {
+        h_acc += audio_cache_key(DEFAULT_GEMINI_MODEL, m4a).len()
+    }
+    let dt_h = (std.sys.Clock.now() - t0) / 400 / 1000
+
+    let t1 = std.sys.Clock.now()
+    let b_acc: u64 = 0
+    for _ in 0..150 {
+        b_acc += build_stt_payload_bytes(m4a, "audio/mp4", "Transcribe", "off", DEFAULT_GEMINI_MODEL).len()
+    }
+    let dt_b = (std.sys.Clock.now() - t1) / 150 / 1000
+
+    let info = PcmWavInfo {
+        sample_rate: 16000,
+        channels: 1,
+        bits_per_sample: 16,
+        byte_rate: 32000,
+        block_align: 2,
+        data_offset: 0,
+        data_len: 320000,
+    }
+    let pcm = Vec.with_capacity<u8>(320000)
+    for i in 0..320000 {
+        pcm.push(if i >= 150000 && i < 160000 { 0 } else { (i % 127).to_u8() })
+    }
+    let wav = slice_pcm_wav(pcm, info, 0, 320000)
+    let h = parse_pcm_wav_header(wav) ?? info
+
+    let t2 = std.sys.Clock.now()
+    let v_acc: u64 = 0
+    for _ in 0..150 {
+        v_acc += find_silence_split(wav, h, 160000, 160000)
+    }
+    let dt_v = (std.sys.Clock.now() - t2) / 150 / 1000
+
+    let t3 = std.sys.Clock.now()
+    let w_acc: u64 = 0
+    for _ in 0..50 {
+        w_acc += build_pcm_slice_payload_bytes(wav, h, 0, 320000, "Transcribe", "off", DEFAULT_GEMINI_MODEL).len()
+    }
+    let dt_w = (std.sys.Clock.now() - t3) / 50 / 1000
+
+    let report = "tape-engine $VERSION benchmark:\n  BLAKE3 128KB:       ${dt_h} us/op ($h_acc)\n  Single-alloc M4A:   ${dt_b} us/op ($b_acc)\n  VAD 10s PCM scan:   ${dt_v} us/op ($v_acc)\n  Zero-copy 320KB WAV:${dt_w} us/op ($w_acc)\n"
+    let wr = try { std.sys.Stdio.write_out(std.bytes.of_str(report))? }
+    match wr { .Ok(_) => 0, .Err(_) => 1 }
+}
+
 priv fn run_cli() -> u8 needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -50,6 +137,9 @@ priv fn run_cli() -> u8 needs { http.Client, http.HostLookup, std.sys.Clock, std
     if args[0] == "--version" || args[0] == "-V" {
         let wr = try { std.sys.Stdio.write_out(std.bytes.of_str("tape-engine $VERSION\n"))? }
         return match wr { .Ok(_) => 0, .Err(_) => 1 }
+    }
+    if args[0] == "--bench" {
+        return run_local_bench()
     }
 
     let cmd = args[0].clone()
@@ -87,6 +177,28 @@ priv fn run_cli() -> u8 needs { http.Client, http.HostLookup, std.sys.Clock, std
             }
             .None => DEFAULT_CHUNK_SECONDS
         }
+        // Persistent BLAKE3 audio cache (<1ms hit on retries or re-imports).
+        let cache_dir = resolve_cache_dir()
+        let cache_entry_path = ""
+        if !cache_dir.is_empty() {
+            let raw_res = try { std.sys.Fs.read(audio_path)? }
+            if raw_res is .Ok(raw_bytes) {
+                let key_hash = audio_cache_key(model, raw_bytes)
+                cache_entry_path = cache_file_path(cache_dir, key_hash)
+                let cached_txt = std.sys.Fs.read_text(cache_entry_path) ?? ""
+                if !cached_txt.trim().is_empty() && has_real_transcript(cached_txt) {
+                    emit_progress("Loaded cached transcript")
+                    let wr = try { write_output(output_path, cached_txt)? }
+                    return match wr {
+                        .Ok(_) => 0
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln(scrub(err.message, key))
+                            1
+                        }
+                    }
+                }
+            }
+        }
         let dns_res = try { http.HostLookup.prewarm(["generativelanguage.googleapis.com"])? }
         if dns_res is .Err(_) {
             emit_progress("Preparing the audio…")
@@ -105,6 +217,15 @@ priv fn run_cli() -> u8 needs { http.Client, http.HostLookup, std.sys.Clock, std
                 temp_base,
                 ffmpeg,
             )?
+            if !cache_entry_path.is_empty() {
+                let mk = try { std.sys.Fs.make_dir_all(cache_dir)? }
+                if mk is .Ok(_) {
+                    let cw = try { std.sys.Fs.write_atomic(cache_entry_path, std.bytes.of_str(text))? }
+                    if cw is .Err(_) {
+                        emit_progress("Transcript ready")
+                    }
+                }
+            }
             write_output(output_path, text)?
         }
         return match res {
@@ -172,7 +293,7 @@ priv fn run_cli() -> u8 needs { http.Client, http.HostLookup, std.sys.Clock, std
             std.sys.Stdio.eprintln("GEMINI_API_KEY is not set")
             return 78
         }
-        let model = flag_value(args, "--model") ?? DEFAULT_GEMINI_MODEL
+        let model = flag_value(args, "--model") ?? DEFAULT_GEMINI_SUMMARY_MODEL
         let dns_res = try { http.HostLookup.prewarm(["generativelanguage.googleapis.com"])? }
         if dns_res is .Err(_) {
             emit_progress("Writing the recap…")

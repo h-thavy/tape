@@ -43,14 +43,15 @@ struct BloodEngine: Sendable {
     func transcribe(
         _ audio: URL,
         prompt: String,
+        model: String = BloodEngineProtocol.defaultTranscriptionModel,
         geminiKey: String,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> String {
         let env = ProcessInfo.processInfo.environment
-        let model = env["TAPE_STT_MODEL"]?.nonEmpty ?? BloodEngineProtocol.defaultTranscriptionModel
+        let resolvedModel = env["TAPE_STT_MODEL"]?.nonEmpty ?? model
         let fallbackModel = env["TAPE_STT_FALLBACK_MODEL"]?.nonEmpty ?? BloodEngineProtocol.defaultFallbackModel
         let thinking = env["TAPE_STT_THINKING"]?.nonEmpty ?? "off"
-        let chunkSecs = env["TAPE_CHUNK_SECONDS"].flatMap(Int.init) ?? 180
+        let chunkSecs = env["TAPE_CHUNK_SECONDS"].flatMap(Int.init) ?? 90
 
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("tape-blood-\(UUID().uuidString)")
@@ -65,7 +66,7 @@ struct BloodEngine: Sendable {
             audioPath: audio.path,
             promptFilePath: promptURL.path,
             outputPath: outputURL.path,
-            model: model,
+            model: resolvedModel,
             fallbackModel: fallbackModel,
             thinkingLevel: thinking,
             chunkSeconds: chunkSecs
@@ -87,14 +88,16 @@ struct BloodEngine: Sendable {
         system: String,
         request: String,
         provider: BloodEngineProtocol.SummaryProvider,
+        model: String? = nil,
         apiKey: String,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> String {
         let env = ProcessInfo.processInfo.environment
-        let modelOverride: String? = switch provider {
+        let envOverride: String? = switch provider {
         case .gemini: env["TAPE_SUMMARY_GEMINI_MODEL"]?.nonEmpty
         case .anthropic: env["TAPE_SUMMARY_CLAUDE_MODEL"]?.nonEmpty
         }
+        let resolvedModel = envOverride ?? model
 
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("tape-blood-sum-\(UUID().uuidString)")
@@ -112,7 +115,7 @@ struct BloodEngine: Sendable {
             requestFilePath: requestURL.path,
             outputPath: outputURL.path,
             provider: provider,
-            model: modelOverride
+            model: resolvedModel
         )
 
         var childEnv = ProcessInfo.processInfo.environment
