@@ -1,0 +1,462 @@
+namespace tape_blood
+
+priv fn usage_text() -> str {
+    "tape-blood $VERSION — Ultra-fast native Blood companion for ~/Documents/Tape\n\nUsage:\n  tape-blood index [--dir DIR]                       Index transcripts & recaps into bsqlite\n  tape-blood search <query> [--dir DIR] [--limit N] [--json]\n                                                     Fuzzy + Khmer UTF-8 search across Tape\n  tape-blood list [--dir DIR] [--limit N] [--json]   List recordings sorted by newest\n  tape-blood read <name> [--dir DIR] [--kind K]      Read recap or transcript for a recording\n  tape-blood pdf <input.md> [output.pdf]             Export Markdown to compressed PDF 1.4\n  tape-blood mcp [--dir DIR]                         Start stdio MCP JSON-RPC 2.0 server\n  tape-blood watch [--dir DIR] [--pdf]               Watch folder and auto-transcribe/recap\n  tape-blood bench                                   Run hot-path benchmark & PGO workload\n  tape-blood --version                               Print version\n  tape-blood --help                                  Show this help\n\nEnvironment:\n  TAPE_DIR        Default: ~/Documents/Tape\n  TAPE_BLOOD_DB   Default: ~/.local/state/tape-blood/index.db\n  GEMINI_API_KEY  Required for `watch` (env, ./.env, or ~/.config/sttkhmerbot/.env)\n"
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    if (try { std.sys.Stdio.write_out(s)? }) is .Err(_) { () }
+}
+
+priv fn print_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("tape-blood error: $msg")
+}
+
+priv fn run_bench() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // 1. BLAKE3 hashing benchmark (128 KiB buffer x 500 = 64 MiB)
+    let sample = Vec.with_capacity<u8>(131072)
+    sample.push(79)
+    sample.push(103)
+    sample.push(103)
+    sample.push(83)
+    for i in 4..131072 {
+        sample.push((i % 251).to_u8())
+    }
+    let t0 = std.sys.Clock.now()
+    let h_acc: u64 = 0
+    for _ in 0..500 {
+        let h = blake3_hex(sample)
+        h_acc += h.len()
+    }
+    let dt_blake_us = (std.sys.Clock.now() - t0) / 1000
+
+    // 2. Single-alloc base64 STT JSON payload benchmark (128 KiB x 200)
+    let t1 = std.sys.Clock.now()
+    let b_acc: u64 = 0
+    for _ in 0..200 {
+        let p = build_stt_payload_bytes(sample, "audio/mp4", DEFAULT_THINKING_LEVEL)
+        b_acc += p.len()
+    }
+    let dt_b64_us = (std.sys.Clock.now() - t1) / 1000
+
+    // 3. bsqlite incremental indexing + fuzzy/Khmer search benchmark
+    let (pid, nonce) = std.sys.Fs.temp_seed("tape-bench")
+    let bench_dir = "/tmp/tape-blood-bench-$pid-$nonce"
+    let bench_db = "$bench_dir/bench.db"
+    if (try { std.sys.Fs.make_dir_all(bench_dir)? }) is .Err(_) {
+        print_err("failed creating bench temp dir")
+        return 1
+    }
+    defer {
+        if (try { std.sys.Fs.remove_tree(bench_dir)? }) is .Err(_) { () }
+    }
+
+    let md_sample = "# Weekly Engineering Sync\n\n## សង្ខេប / Summary\n\n- បានពិភាក្សាអំពីប្រព័ន្ធ Sakura AI Accounting និង GDT e-Filing workflow។\n- Finalized native Blood PDF exporter and MCP server latency under 1 ms.\n\n## Key Points\n\n- Zero-copy base64 encoding + BLAKE3 cache deduplication.\n- Khmer Unicode CIDFontType2 Identity-H embedding with deflate compression.\n\n## Next Steps\n\n- Ship `tape-blood` to `~/.local/bin/tape-blood`.\n"
+    for i in 0..40 {
+        let doc_path = std.path.join(bench_dir, "meeting-$i.recap.md")
+        if (try { std.sys.Fs.write_atomic(doc_path, std.bytes.of_str("$md_sample\nItem $i\n"))? }) is .Err(_) { () }
+    }
+
+    let db_res = try { open_index_db(bench_db)? }
+    let idx_us: u64 = 0
+    let reidx_us: u64 = 0
+    let search_us: u64 = 0
+    let search_hits: u64 = 0
+    match db_res {
+        .Ok(db) => {
+            if (try { sync_index(mut db, bench_dir)? }) is .Ok(st1) {
+                idx_us = st1.elapsed_us
+            }
+            if (try { sync_index(mut db, bench_dir)? }) is .Ok(st2) {
+                reidx_us = st2.elapsed_us
+            }
+            let docs_res = try { load_indexed_docs(mut db, .Some(bench_dir.clone()))? }
+            if docs_res is .Ok(docs) {
+                let ts0 = std.sys.Clock.now()
+                for _ in 0..100 {
+                    let h1 = search_docs_in_memory(docs, "Sakura Accounting", 5)
+                    let h2 = search_docs_in_memory(docs, "ប្រព័ន្ធ", 5)
+                    search_hits += h1.len() + h2.len()
+                }
+                search_us = (std.sys.Clock.now() - ts0) / 1000
+            }
+            bsqlite.Database.close(move db)
+        }
+        .Err(_) => ()
+    }
+
+    // 4. Pure-Blood MD -> PDF export benchmark (preload font once, measure both cached & full)
+    let font_opt = load_system_khmer_font()
+    let tp0 = std.sys.Clock.now()
+    let pdf_bytes_acc: u64 = 0
+    for _ in 0..20 {
+        let pdf = markdown_to_pdf_with_font("Weekly Engineering Sync", md_sample, font_opt)
+        pdf_bytes_acc += pdf.len()
+    }
+    let dt_pdf_us = (std.sys.Clock.now() - tp0) / 1000
+
+    let tp1 = std.sys.Clock.now()
+    let pdf_fallback = markdown_to_pdf_with_font("Weekly Engineering Sync", md_sample, .None)
+    let dt_pdf_fb_us = (std.sys.Clock.now() - tp1) / 1000
+
+    let blake_ms = dt_blake_us.to_f64() / 1000.0
+    let b64_ms = dt_b64_us.to_f64() / 1000.0
+    let idx_ms = idx_us.to_f64() / 1000.0
+    let reidx_ms = reidx_us.to_f64() / 1000.0
+    let search_per_q_us = search_us / 200
+    let pdf_per_doc_ms = (dt_pdf_us.to_f64() / 20.0) / 1000.0
+    let pdf_fb_ms = dt_pdf_fb_us.to_f64() / 1000.0
+
+    write_stdout("tape-blood benchmark ($VERSION):\n")
+    write_stdout("  blake3 64 MiB (500 x 128 KiB):       ${blake_ms} ms (check=$h_acc)\n")
+    write_stdout("  base64 payload 25.6 MiB (200 x 128K): ${b64_ms} ms (bytes=$b_acc)\n")
+    write_stdout("  bsqlite cold index (40 files):        ${idx_ms} ms\n")
+    write_stdout("  bsqlite incremental skip (40 files):  ${reidx_ms} ms\n")
+    write_stdout("  fuzzy+Khmer search (200 queries):     ${search_per_q_us} us/query (hits=$search_hits)\n")
+    write_stdout("  md->pdf (Khmer TTF CIDFont, avg/doc): ${pdf_per_doc_ms} ms (total_bytes=$pdf_bytes_acc)\n")
+    write_stdout("  md->pdf (Helvetica Type1 fallback):   ${pdf_fb_ms} ms (bytes=${pdf_fallback.len()})\n")
+    0
+}
+
+priv fn cmd_index(dir_opt: Option<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = load_config(dir_opt)
+    let db = match (try { open_index_db(cfg.db_path)? }) {
+        .Ok(d) => d
+        .Err(e) => {
+            print_err(e.message)
+            return 1
+        }
+    }
+    let st_res = try { sync_index(mut db, cfg.tape_dir)? }
+    bsqlite.Database.close(move db)
+    match st_res {
+        .Ok(st) => {
+            let ms = st.elapsed_us.to_f64() / 1000.0
+            write_stdout("Indexed ${cfg.tape_dir}: total=${st.total} added=${st.added} updated=${st.updated} skipped=${st.skipped} removed=${st.removed} in ${ms} ms\n")
+            0
+        }
+        .Err(e) => {
+            print_err(e.message)
+            1
+        }
+    }
+}
+
+priv fn cmd_search(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir_opt: Option<str> = .None
+    let limit: u64 = 10
+    let as_json = false
+    let q_parts: Vec<str> = []
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--dir" && i + 1 < args.len() {
+            dir_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--limit" && i + 1 < args.len() {
+            limit = std.num.parse_u64(args[i + 1]) ?? 10
+            i += 2
+        } else if a == "--json" {
+            as_json = true
+            i += 1
+        } else {
+            q_parts.push(a.clone())
+            i += 1
+        }
+    }
+
+    let query = std.text.join(q_parts, " ").trim()
+    if query.is_empty() {
+        print_err("usage: tape-blood search <query> [--dir DIR] [--limit N] [--json]")
+        return 2
+    }
+
+    let cfg = load_config(dir_opt)
+    let db = match (try { open_index_db(cfg.db_path)? }) {
+        .Ok(d) => d
+        .Err(e) => {
+            print_err(e.message)
+            return 1
+        }
+    }
+
+    let t0 = std.sys.Clock.now()
+    let sync_res = try { sync_index(mut db, cfg.tape_dir)? }
+    if sync_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        print_err(e.message)
+        return 1
+    }
+    let hits_res = try { search_docs(mut db, .Some(cfg.tape_dir), query, limit)? }
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000
+    bsqlite.Database.close(move db)
+
+    match hits_res {
+        .Ok(hits) => {
+            if as_json {
+                write_stdout("${format_search_hits_json(hits, cfg.tz_offset_hours)}\n")
+            } else {
+                write_stdout("Found ${hits.len()} match(es) for \"$query\" (${elapsed_us} us):\n")
+                for k in 0..hits.len() {
+                    let h = hits[k]
+                    let rank = k + 1
+                    let ts_str = format_timestamp_ns(h.mtime_ns, cfg.tz_offset_hours)
+                    write_stdout("  [$rank] ${h.name} (${h.kind}, $ts_str, score=${h.score})\n      ${h.snippet}\n")
+                }
+            }
+            0
+        }
+        .Err(e) => {
+            print_err(e.message)
+            1
+        }
+    }
+}
+
+priv fn cmd_list(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir_opt: Option<str> = .None
+    let limit: u64 = 25
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--dir" && i + 1 < args.len() {
+            dir_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--limit" && i + 1 < args.len() {
+            limit = std.num.parse_u64(args[i + 1]) ?? 25
+            i += 2
+        } else if a == "--json" {
+            as_json = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let cfg = load_config(dir_opt)
+    let db = match (try { open_index_db(cfg.db_path)? }) {
+        .Ok(d) => d
+        .Err(e) => {
+            print_err(e.message)
+            return 1
+        }
+    }
+    let res = try { list_tapes(mut db, cfg.tape_dir, limit)? }
+    bsqlite.Database.close(move db)
+    match res {
+        .Ok(items) => {
+            if as_json {
+                let out = std.bytes.Bytes.with_capacity(items.len() * 192 + 16)
+                out.push_byte(91)
+                for k in 0..items.len() {
+                    let it = items[k]
+                    if k > 0 { out.push_byte(44) }
+                    out.push_str("{\"stem\":")
+                    std.json.push_str(mut out, it.stem)
+                    let ht = if it.has_transcript { "true" } else { "false" }
+                    let hr = if it.has_recap { "true" } else { "false" }
+                    out.push_str(",\"has_transcript\":$ht,\"has_recap\":$hr,\"modified\":")
+                    std.json.push_str(mut out, format_timestamp_ns(it.mtime_ns, cfg.tz_offset_hours))
+                    out.push_byte(125)
+                }
+                out.push_byte(93)
+                let json_str = out.to_str() ?? "[]"
+                write_stdout("$json_str\n")
+            } else {
+                for k in 0..items.len() {
+                    let it = items[k]
+                    let tr_tag = if it.has_transcript { "T" } else { "-" }
+                    let rc_tag = if it.has_recap { "R" } else { "-" }
+                    let ts_str = format_timestamp_ns(it.mtime_ns, cfg.tz_offset_hours)
+                    write_stdout("[$tr_tag$rc_tag] $ts_str  ${it.stem}\n")
+                }
+            }
+            0
+        }
+        .Err(e) => {
+            print_err(e.message)
+            1
+        }
+    }
+}
+
+priv fn cmd_read(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir_opt: Option<str> = .None
+    let kind_pref = ""
+    let name_parts: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--dir" && i + 1 < args.len() {
+            dir_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--kind" && i + 1 < args.len() {
+            kind_pref = args[i + 1].clone()
+            i += 2
+        } else {
+            name_parts.push(a.clone())
+            i += 1
+        }
+    }
+    let name = std.text.join(name_parts, " ").trim()
+    if name.is_empty() {
+        print_err("usage: tape-blood read <name> [--dir DIR] [--kind recap|transcript]")
+        return 2
+    }
+
+    let cfg = load_config(dir_opt)
+    let db = match (try { open_index_db(cfg.db_path)? }) {
+        .Ok(d) => d
+        .Err(e) => {
+            print_err(e.message)
+            return 1
+        }
+    }
+    let res = try { read_tape(mut db, cfg.tape_dir, name, kind_pref)? }
+    bsqlite.Database.close(move db)
+    match res {
+        .Ok(tc) => {
+            write_stdout("${tc.content}\n")
+            0
+        }
+        .Err(e) => {
+            print_err(e.message)
+            1
+        }
+    }
+}
+
+priv fn cmd_pdf(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        print_err("usage: tape-blood pdf <input.md> [output.pdf]")
+        return 2
+    }
+    let input_path = args[1]
+    let output_path = if args.len() >= 3 {
+        args[2].clone()
+    } else if input_path.ends_with(".md") && input_path.len() > 3 {
+        "${input_path[0..input_path.len() - 3]}.pdf"
+    } else {
+        "$input_path.pdf"
+    }
+
+    let t0 = std.sys.Clock.now()
+    let res = try { export_markdown_file_to_pdf(input_path, output_path)? }
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000
+    match res {
+        .Ok(sz) => {
+            let ms = elapsed_us.to_f64() / 1000.0
+            write_stdout("Wrote $output_path ($sz bytes) in ${ms} ms\n")
+            0
+        }
+        .Err(e) => {
+            print_err(e.message)
+            1
+        }
+    }
+}
+
+priv fn parse_dir_flag(args: [str]) -> (Option<str>, bool) {
+    let dir_opt: Option<str> = .None
+    let emit_pdf = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--dir" && i + 1 < args.len() {
+            dir_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--pdf" {
+            emit_pdf = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    (dir_opt, emit_pdf)
+}
+
+priv fn run_cli() -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        write_stdout(usage_text())
+        return 0
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        write_stdout(usage_text())
+        return 0
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        write_stdout("tape-blood $VERSION\n")
+        return 0
+    }
+    if cmd == "bench" || cmd == "--bench" {
+        return run_bench()
+    }
+    if cmd == "index" {
+        let (dir_opt, _) = parse_dir_flag(args)
+        return cmd_index(dir_opt)
+    }
+    if cmd == "search" {
+        return cmd_search(args)
+    }
+    if cmd == "list" {
+        return cmd_list(args)
+    }
+    if cmd == "read" {
+        return cmd_read(args)
+    }
+    if cmd == "pdf" {
+        return cmd_pdf(args)
+    }
+    if cmd == "mcp" {
+        let (dir_opt, _) = parse_dir_flag(args)
+        let cfg = load_config(dir_opt)
+        let res = try { run_mcp_server(cfg)? }
+        if res is .Err(e) {
+            print_err(e.message)
+            return 1
+        }
+        return 0
+    }
+    if cmd == "watch" {
+        let (dir_opt, emit_pdf) = parse_dir_flag(args)
+        let cfg = load_config(dir_opt)
+        let res = try { run_watcher(cfg, emit_pdf)? }
+        if res is .Err(e) {
+            print_err(e.message)
+            return 1
+        }
+        return 0
+    }
+
+    print_err("unknown command '$cmd' (run `tape-blood --help`)")
+    2
+}
+
+pub fn main() -> u8 needs { std.os.Libc } {
+    let reactor_cfg = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_idle_per_host: 4,
+        max_idle_total: 8,
+        idle_pool_timeout_ms: 90_000,
+    }
+    let res = try {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.HostLookup.Cached(300_000_000_000),
+            http.Client.Reactor(reactor_cfg),
+        } {
+            run_cli()
+        }
+    }
+    match res {
+        .Ok(code) => code
+        .Err(_) => 1
+    }
+}

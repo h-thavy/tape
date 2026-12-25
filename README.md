@@ -170,3 +170,12 @@ written under ignored `build/pdf-qa/`. The fixture contains invented meeting con
 The optional [Tape Recaps extension](integrations/claude-desktop/README.md) lets
 Claude Desktop search and read local Markdown recaps in a regular chat. It does
 not read recordings or transcripts or upload files in the background.
+
+## Optional native Blood companion CLI & MCP server
+
+For power users with [Blood](https://github.com/anomalyco/blood) installed,
+[integrations/tape-blood](integrations/tape-blood/README.md) provides a
+self-contained optional companion binary (`tape-blood`) for sub-millisecond
+Khmer/English `bsqlite` + fuzzy search, stdio MCP access, pure-Blood Markdown
+to PDF export, and a headless folder watcher — without adding any Blood
+dependency to `Tape.app`.

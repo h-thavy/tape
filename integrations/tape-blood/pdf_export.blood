@@ -1,0 +1,1051 @@
+namespace tape_blood
+
+pub const MACOS_KHMER_TTF: str = "/System/Library/Fonts/Supplemental/Khmer Sangam MN.ttf"
+
+priv const PAGE_W: i64 = 595
+priv const PAGE_H: i64 = 842
+priv const MARGIN_L: i64 = 46
+priv const MARGIN_R: i64 = 46
+priv const MARGIN_T: i64 = 50
+priv const MARGIN_B: i64 = 50
+priv const CONTENT_W_MILLI: i64 = (PAGE_W - MARGIN_L - MARGIN_R) * 1000
+
+@derive(Copy)
+priv struct CmapSeg {
+    pub start_code: u16
+    pub end_code: u16
+    pub id_delta: i32
+    pub id_range_off: u16
+    pub slot_offset: u64
+}
+
+pub struct TtfFont {
+    pub raw: Vec<u8>
+    pub units_per_em: i64
+    pub ascent: i64
+    pub descent: i64
+    pub xmin: i64
+    pub ymin: i64
+    pub xmax: i64
+    pub ymax: i64
+    pub num_glyphs: u16
+    pub num_hmetrics: u16
+    pub hmtx_off: u64
+    pub segs: Vec<CmapSeg>
+}
+
+@derive(Copy)
+priv enum PdfItemKind {
+    Heading1
+    Heading2
+    Heading3
+    Para
+    Bullet
+    Quote
+    CodeLine
+    Rule
+    Space
+}
+
+priv struct PdfItem {
+    pub kind: PdfItemKind
+    pub text: str
+    pub indent: i64
+    pub prefix: str
+}
+
+priv struct PageStream {
+    pub buf: std.bytes.Bytes
+}
+
+priv fn be_u16(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() * 256) + b[off + 1].to_u16()
+}
+
+priv fn be_i16(b: [u8], off: u64) -> i64 {
+    let u = be_u16(b, off).to_i64()
+    if u >= 32768 { u - 65536 } else { u }
+}
+
+priv fn be_u32(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() * 16777216)
+        + (b[off + 1].to_u64() * 65536)
+        + (b[off + 2].to_u64() * 256)
+        + b[off + 3].to_u64()
+}
+
+priv fn tag_eq(b: [u8], off: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> bool {
+    off + 4 <= b.len
+        && b[off] == t0
+        && b[off + 1] == t1
+        && b[off + 2] == t2
+        && b[off + 3] == t3
+}
+
+pub fn parse_ttf_font(move raw: Vec<u8>) -> Option<TtfFont> {
+    if raw.len() < 12 {
+        return .None
+    }
+    let sfnt = be_u32(raw, 0)
+    if sfnt != 0x00010000 && sfnt != 0x74727565 {
+        return .None
+    }
+    let num_tables = be_u16(raw, 4).to_u64()
+    if 12 + num_tables * 16 > raw.len() {
+        return .None
+    }
+
+    let head_off: u64 = 0
+    let head_len: u64 = 0
+    let hhea_off: u64 = 0
+    let hhea_len: u64 = 0
+    let maxp_off: u64 = 0
+    let maxp_len: u64 = 0
+    let cmap_off: u64 = 0
+    let cmap_len: u64 = 0
+    let hmtx_off: u64 = 0
+    let hmtx_len: u64 = 0
+
+    for i in 0..num_tables {
+        let rec = 12 + i * 16
+        let toff = be_u32(raw, rec + 8)
+        let tlen = be_u32(raw, rec + 12)
+        if toff + tlen > raw.len() {
+            continue
+        }
+        // "head"
+        if tag_eq(raw, rec, 104, 101, 97, 100) {
+            head_off = toff
+            head_len = tlen
+        } else if tag_eq(raw, rec, 104, 104, 101, 97) {
+            // "hhea"
+            hhea_off = toff
+            hhea_len = tlen
+        } else if tag_eq(raw, rec, 109, 97, 120, 112) {
+            // "maxp"
+            maxp_off = toff
+            maxp_len = tlen
+        } else if tag_eq(raw, rec, 99, 109, 97, 112) {
+            // "cmap"
+            cmap_off = toff
+            cmap_len = tlen
+        } else if tag_eq(raw, rec, 104, 109, 116, 120) {
+            // "hmtx"
+            hmtx_off = toff
+            hmtx_len = tlen
+        }
+    }
+
+    if head_len < 44 || hhea_len < 36 || maxp_len < 6 || cmap_len < 12 || hmtx_len < 4 {
+        return .None
+    }
+
+    let units_per_em = be_u16(raw, head_off + 18).to_i64()
+    if units_per_em <= 0 {
+        return .None
+    }
+    let xmin = be_i16(raw, head_off + 36)
+    let ymin = be_i16(raw, head_off + 38)
+    let xmax = be_i16(raw, head_off + 40)
+    let ymax = be_i16(raw, head_off + 42)
+
+    let ascent = be_i16(raw, hhea_off + 4)
+    let descent = be_i16(raw, hhea_off + 6)
+    let num_hmetrics = be_u16(raw, hhea_off + 34)
+    let num_glyphs = be_u16(raw, maxp_off + 4)
+    if num_hmetrics == 0 || num_glyphs == 0 {
+        return .None
+    }
+
+    let nsub = be_u16(raw, cmap_off + 2).to_u64()
+    if 4 + nsub * 8 > cmap_len {
+        return .None
+    }
+    let chosen_sub: Option<u64> = .None
+    for i in 0..nsub {
+        let rec = cmap_off + 4 + i * 8
+        let pid = be_u16(raw, rec)
+        let eid = be_u16(raw, rec + 2)
+        let sub_rel = be_u32(raw, rec + 4)
+        let sub_abs = cmap_off + sub_rel
+        if sub_abs + 14 <= cmap_off + cmap_len && be_u16(raw, sub_abs) == 4 {
+            if pid == 3 && eid == 1 {
+                chosen_sub = .Some(sub_abs)
+                break
+            } else if pid == 0 && chosen_sub.is_none() {
+                chosen_sub = .Some(sub_abs)
+            }
+        }
+    }
+    let .Some(sub) = chosen_sub else { return .None }
+    let seg_count = be_u16(raw, sub + 6).to_u64() / 2
+    let end_base = sub + 14
+    let start_base = end_base + seg_count * 2 + 2
+    let delta_base = start_base + seg_count * 2
+    let roff_base = delta_base + seg_count * 2
+    if roff_base + seg_count * 2 > raw.len() {
+        return .None
+    }
+
+    let segs: Vec<CmapSeg> = Vec.with_capacity(seg_count)
+    for i in 0..seg_count {
+        let ec = be_u16(raw, end_base + i * 2)
+        let sc = be_u16(raw, start_base + i * 2)
+        let dl = be_i16(raw, delta_base + i * 2).to_i32()
+        let ro = be_u16(raw, roff_base + i * 2)
+        segs.push(CmapSeg {
+            start_code: sc,
+            end_code: ec,
+            id_delta: dl,
+            id_range_off: ro,
+            slot_offset: roff_base + i * 2,
+        })
+    }
+
+    .Some(TtfFont {
+        raw,
+        units_per_em,
+        ascent,
+        descent,
+        xmin,
+        ymin,
+        xmax,
+        ymax,
+        num_glyphs,
+        num_hmetrics,
+        hmtx_off,
+        segs,
+    })
+}
+
+pub fn load_system_khmer_font() -> Option<TtfFont> needs { std.sys.Fs } {
+    let bytes_opt: Option<Vec<u8>> = try { std.sys.Fs.read(MACOS_KHMER_TTF)? }
+    let .Some(raw) = bytes_opt else { return .None }
+    parse_ttf_font(move raw)
+}
+
+priv fn ttf_lookup_gid(font: TtfFont, cp: u32) -> u16 {
+    if cp > 0xFFFF {
+        return 0
+    }
+    let c = cp.to_u16()
+    for i in 0..font.segs.len() {
+        let s = font.segs[i]
+        if c >= s.start_code && c <= s.end_code {
+            if s.id_range_off == 0 {
+                let g = (c.to_i32() + s.id_delta) % 65536
+                let gu = if g < 0 { g + 65536 } else { g }
+                return gu.to_u16()
+            }
+            let pos = s.slot_offset + s.id_range_off.to_u64() + (c - s.start_code).to_u64() * 2
+            if pos + 2 <= font.raw.len() {
+                let raw_g = be_u16(font.raw, pos)
+                if raw_g == 0 {
+                    return 0
+                }
+                let g = (raw_g.to_i32() + s.id_delta) % 65536
+                let gu = if g < 0 { g + 65536 } else { g }
+                return gu.to_u16()
+            }
+            return 0
+        }
+    }
+    0
+}
+
+priv fn ttf_gid_width_1000(font: TtfFont, gid: u16) -> i64 {
+    let idx = if gid < font.num_hmetrics { gid.to_u64() } else { (font.num_hmetrics - 1).to_u64() }
+    let pos = font.hmtx_off + idx * 4
+    if pos + 2 > font.raw.len() {
+        return 500
+    }
+    let aw = be_u16(font.raw, pos).to_i64()
+    (aw * 1000) / font.units_per_em
+}
+
+priv fn fallback_char_width_1000(cp: u32) -> i64 {
+    if cp == 32 || cp == 105 || cp == 108 || cp == 106 || cp == 116 || cp == 102 || cp == 114 || cp == 46 || cp == 44 || cp == 58 || cp == 59 || cp == 33 {
+        280
+    } else if cp == 109 || cp == 119 || cp == 77 || cp == 87 {
+        820
+    } else if cp >= 65 && cp <= 90 {
+        660
+    } else {
+        530
+    }
+}
+
+priv fn measure_text_milli(font_opt: Option<TtfFont>, s: str, font_size: i64, is_mono: bool) -> i64 {
+    let total_1000: i64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0 {
+            break
+        }
+        let cp = dec.c
+        pos += dec.len
+        if is_mono {
+            total_1000 += 600
+        } else if font_opt is .Some(font) {
+            let gid = ttf_lookup_gid(font, cp)
+            total_1000 += ttf_gid_width_1000(font, gid)
+        } else {
+            total_1000 += fallback_char_width_1000(cp)
+        }
+    }
+    total_1000 * font_size
+}
+
+priv fn is_khmer_combining(cp: u32) -> bool {
+    (cp >= 0x17B4 && cp <= 0x17D3) || cp == 0x17DD
+}
+
+priv fn is_ascii_only(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wrap_line_to_width(
+    font_opt: Option<TtfFont>,
+    text: str,
+    max_w_milli: i64,
+    font_size: i64,
+    is_mono: bool,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    let clean = text.replace("\r", "")
+    if clean.trim().is_empty() {
+        return lines
+    }
+    let start: u64 = 0
+    while start < clean.len() {
+        // Skip leading ASCII spaces on wrapped lines
+        while start < clean.len() && clean.byte(start) == 32 {
+            start += 1
+        }
+        if start >= clean.len() {
+            break
+        }
+        let pos = start
+        let cur_w_1000: i64 = 0
+        let last_break: Option<u64> = .None
+        let last_safe_cluster: u64 = start
+
+        while pos < clean.len() {
+            let dec = std.text.decode_char(clean, pos)
+            if dec.len == 0 {
+                break
+            }
+            let cp = dec.c
+            let next_pos = pos + dec.len
+            let cw = if is_mono {
+                600
+            } else if font_opt is .Some(font) {
+                ttf_gid_width_1000(font, ttf_lookup_gid(font, cp))
+            } else {
+                fallback_char_width_1000(cp)
+            }
+
+            if (cur_w_1000 + cw) * font_size > max_w_milli && pos > start {
+                let cut = match last_break {
+                    .Some(b) if b > start => b
+                    _ => if last_safe_cluster > start { last_safe_cluster } else { pos }
+                }
+                lines.push(clean[start..cut].trim())
+                start = cut
+                break
+            }
+
+            cur_w_1000 += cw
+            if !is_khmer_combining(cp) && pos > start {
+                last_safe_cluster = pos
+            }
+            if cp == 32 || cp == 45 || cp == 0x200B {
+                last_break = .Some(next_pos)
+            }
+            pos = next_pos
+            if pos >= clean.len() {
+                lines.push(clean[start..clean.len()].trim())
+                start = clean.len()
+                break
+            }
+        }
+    }
+    lines
+}
+
+priv fn render_inline_text(mut inl: md.Inlines, slice: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    inl.parse(slice, |ev| {
+        match ev {
+            .Text { text } => out.push_bytes(text)
+            .Code { text } => {
+                out.push_byte(96)
+                out.push_bytes(text)
+                out.push_byte(96)
+            }
+            .Autolink { text, .. } => out.push_bytes(text)
+            .Break { .. } => out.push_byte(32)
+            _ => ()
+        }
+    })
+    out.to_str() ?? ""
+}
+
+priv fn parse_markdown_items(md_src: str, has_unicode_font: bool) -> Vec<PdfItem> {
+    let items: Vec<PdfItem> = []
+    let quote_depth: i64 = 0
+    let list_depth: i64 = 0
+    let ordered_stack: Vec<u64> = []
+
+    md.parse_events(md_src, md.Flavor.Gfm, |batch, mut inl| {
+        for i in 0..batch.events.len() {
+            let ev = batch.events[i]
+            match ev {
+                .Quote { count } => {
+                    quote_depth += count.to_i64()
+                }
+                .EndQuote { count } => {
+                    quote_depth -= count.to_i64()
+                    if quote_depth < 0 {
+                        quote_depth = 0
+                    }
+                }
+                .Item { kind, position, task } => {
+                    let is_first = match position {
+                        .First { .. } => true
+                        .Next => false
+                    }
+                    if is_first {
+                        list_depth += 1
+                        match kind {
+                            .Ordered { start } => ordered_stack.push(start)
+                            .Bullet => ordered_stack.push(0)
+                        }
+                    } else if !ordered_stack.is_empty() {
+                        let top = ordered_stack.len() - 1
+                        if ordered_stack[top] > 0 {
+                            ordered_stack[top] = ordered_stack[top] + 1
+                        }
+                    }
+                    let bullet_char = if has_unicode_font { "• " } else { "- " }
+                    let pfx = match kind {
+                        .Bullet => match task {
+                            .Checked => "[x] "
+                            .Unchecked => "[ ] "
+                            .None => bullet_char.clone()
+                        }
+                        .Ordered { .. } => {
+                            let n = if !ordered_stack.is_empty() { ordered_stack[ordered_stack.len() - 1] } else { 1 }
+                            "$n. "
+                        }
+                    }
+                    let indent = list_depth * 14
+                    // Tag next para inside item using a marker item or handle directly when Para arrives.
+                    items.push(PdfItem { kind: PdfItemKind.Bullet, text: "", indent, prefix: pfx })
+                }
+                .EndItem => ()
+                .EndList { count, .. } => {
+                    let n = count.to_i64()
+                    list_depth -= n
+                    if list_depth < 0 {
+                        list_depth = 0
+                    }
+                    for _ in 0..count {
+                        if !ordered_stack.is_empty() {
+                            if (try { ordered_stack.pop()? }) is .Err(_) { () }
+                        }
+                    }
+                    if list_depth == 0 {
+                        items.push(PdfItem { kind: PdfItemKind.Space, text: "", indent: 0, prefix: "" })
+                    }
+                }
+                .Heading { level, text } => {
+                    let txt = render_inline_text(mut inl, text.slice(batch.text)).trim()
+                    if !txt.is_empty() {
+                        let hk = if level == 1 {
+                            PdfItemKind.Heading1
+                        } else if level == 2 {
+                            PdfItemKind.Heading2
+                        } else {
+                            PdfItemKind.Heading3
+                        }
+                        items.push(PdfItem { kind: hk, text: txt, indent: 0, prefix: "" })
+                    }
+                }
+                .Para { text, .. } => {
+                    let txt = render_inline_text(mut inl, text.slice(batch.text)).trim()
+                    if !txt.is_empty() {
+                        if !items.is_empty() && items[items.len() - 1].kind is .Bullet && items[items.len() - 1].text.is_empty() {
+                            let idx = items.len() - 1
+                            items[idx].text = txt
+                        } else if quote_depth > 0 {
+                            items.push(PdfItem { kind: PdfItemKind.Quote, text: txt, indent: quote_depth * 14, prefix: "" })
+                        } else {
+                            items.push(PdfItem { kind: PdfItemKind.Para, text: txt, indent: list_depth * 14, prefix: "" })
+                        }
+                    }
+                }
+                .Rule => {
+                    items.push(PdfItem { kind: PdfItemKind.Rule, text: "", indent: 0, prefix: "" })
+                }
+                .Code { text, .. } => {
+                    let raw_code = std.text.from_utf8_lossy(text.slice(batch.text))
+                    let lines = raw_code.lines()
+                    for k in 0..lines.len() {
+                        items.push(PdfItem { kind: PdfItemKind.CodeLine, text: lines[k].clone(), indent: 10, prefix: "" })
+                    }
+                    items.push(PdfItem { kind: PdfItemKind.Space, text: "", indent: 0, prefix: "" })
+                }
+                .Table { text, .. } => {
+                    let raw_tbl = std.text.from_utf8_lossy(text.slice(batch.text))
+                    let lines = raw_tbl.lines()
+                    for k in 0..lines.len() {
+                        let row = lines[k].trim()
+                        if !row.is_empty() {
+                            items.push(PdfItem { kind: PdfItemKind.Para, text: row, indent: 6, prefix: "" })
+                        }
+                    }
+                    items.push(PdfItem { kind: PdfItemKind.Space, text: "", indent: 0, prefix: "" })
+                }
+                .Raw { .. } => ()
+            }
+        }
+    })
+    items
+}
+
+priv fn push_pdf_hex_text(
+    mut out: std.bytes.Bytes,
+    font: TtfFont,
+    s: str,
+    mut used_gids: Map<u16, u32>,
+) {
+    out.push_byte(60)
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0 {
+            break
+        }
+        let cp: u32 = dec.c
+        pos += dec.len
+        let gid = ttf_lookup_gid(font, cp)
+        if !used_gids.contains(gid) {
+            used_gids.insert(gid, cp)
+        }
+        out.push_hex(gid.to_u64(), 4, std.enc.Case.Upper)
+    }
+    out.push_byte(62)
+}
+
+priv fn push_pdf_ascii_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(40)
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0 {
+            break
+        }
+        let cp = dec.c
+        pos += dec.len
+        if cp == 40 || cp == 41 || cp == 92 {
+            out.push_byte(92)
+            out.push_byte(cp.to_u8())
+        } else if cp >= 32 && cp <= 126 {
+            out.push_byte(cp.to_u8())
+        } else if cp == 0x2022 {
+            out.push_byte(45)
+        } else if cp == 0x2013 || cp == 0x2014 {
+            out.push_byte(45)
+        } else if cp == 0x2018 || cp == 0x2019 {
+            out.push_byte(39)
+        } else if cp == 0x201C || cp == 0x201D {
+            out.push_byte(34)
+        } else if cp >= 160 && cp <= 255 {
+            out.push_byte(cp.to_u8())
+        } else {
+            out.push_byte(63)
+        }
+    }
+    out.push_byte(41)
+}
+
+priv fn draw_text_line(
+    mut ps: std.bytes.Bytes,
+    font_opt: Option<TtfFont>,
+    mut used_gids: Map<u16, u32>,
+    font_key: str,
+    size_pt: i64,
+    x_pt: i64,
+    y_pt: i64,
+    r: str,
+    g: str,
+    b: str,
+    bold_stroke: bool,
+    text: str,
+) {
+    let use_cid = font_opt.is_some() && font_key == "/F1"
+    ps.push_str("BT\n$font_key $size_pt Tf\n$r $g $b rg\n")
+    if bold_stroke && use_cid {
+        ps.push_str("2 Tr 0.25 w $r $g $b RG\n")
+    } else {
+        ps.push_str("0 Tr\n")
+    }
+    ps.push_str("1 0 0 1 $x_pt $y_pt Tm\n")
+    if font_opt is .Some(font) {
+        if use_cid {
+            push_pdf_hex_text(mut ps, font, text, mut used_gids)
+        } else {
+            push_pdf_ascii_text(mut ps, text)
+        }
+    } else {
+        push_pdf_ascii_text(mut ps, text)
+    }
+    ps.push_str(" Tj\n0 Tr\nET\n")
+}
+
+priv fn build_tounicode_cmap(used_gids: Map<u16, u32>) -> Vec<u8> {
+    let gids = used_gids.keys_view()
+    let sorted: Vec<u16> = Vec.with_capacity(gids.len())
+    for i in 0..gids.len() {
+        sorted.push(gids[i])
+    }
+    sorted.sort()
+
+    let out = std.bytes.Bytes.with_capacity(512 + sorted.len() * 20)
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+
+    let idx: u64 = 0
+    while idx < sorted.len() {
+        let rem = sorted.len() - idx
+        let chunk = if rem > 100 { 100 } else { rem }
+        out.push_u64(chunk)
+        out.push_str(" beginbfchar\n")
+        for j in 0..chunk {
+            let gid = sorted[idx + j]
+            let cp = used_gids.get_cloned(gid) ?? 32
+            out.push_byte(60)
+            out.push_hex(gid.to_u64(), 4, std.enc.Case.Upper)
+            out.push_str("> <")
+            out.push_hex(cp.to_u64(), 4, std.enc.Case.Upper)
+            out.push_str(">\n")
+        }
+        out.push_str("endbfchar\n")
+        idx += chunk
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_widths_array(font: TtfFont, used_gids: Map<u16, u32>) -> str {
+    let gids = used_gids.keys_view()
+    let sorted: Vec<u16> = Vec.with_capacity(gids.len())
+    for i in 0..gids.len() {
+        sorted.push(gids[i])
+    }
+    sorted.sort()
+
+    let out = std.bytes.Bytes.with_capacity(sorted.len() * 14 + 16)
+    out.push_byte(91)
+    for i in 0..sorted.len() {
+        let gid = sorted[i]
+        let w = ttf_gid_width_1000(font, gid)
+        if i > 0 {
+            out.push_byte(32)
+        }
+        out.push_u64(gid.to_u64())
+        out.push_str(" [")
+        out.push_i64(w)
+        out.push_byte(93)
+    }
+    out.push_byte(93)
+    out.to_str() ?? "[]"
+}
+
+priv fn push_xref_entry(mut out: std.bytes.Bytes, off: u64) {
+    let s = std.text.show(off)
+    for _ in s.len()..10 {
+        out.push_byte(48)
+    }
+    out.push_str(s)
+    out.push_str(" 00000 n \n")
+}
+
+pub fn markdown_to_pdf_with_font(title: str, md_text: str, font_opt: Option<TtfFont>) -> Vec<u8> {
+    let has_ttf = font_opt.is_some()
+    let items = parse_markdown_items(md_text, has_ttf)
+
+    // Prepend document title if markdown doesn't already start with H1
+    let has_h1 = !items.is_empty() && items[0].kind is .Heading1
+    if !title.trim().is_empty() && !has_h1 {
+        let with_title: Vec<PdfItem> = [
+            PdfItem { kind: PdfItemKind.Heading1, text: title.trim(), indent: 0, prefix: "" },
+        ]
+        for i in 0..items.len() {
+            with_title.push(items[i].clone())
+        }
+        items = with_title
+    }
+
+    let used_gids: Map<u16, u32> = Map.new()
+    used_gids.insert(0, 32)
+
+    let pages: Vec<PageStream> = []
+    let cur_buf = std.bytes.Bytes.with_capacity(4096)
+    let cur_y: i64 = PAGE_H - MARGIN_T
+
+    for idx in 0..items.len() {
+        let item = items[idx]
+        match item.kind {
+            .Space => {
+                cur_y -= 6
+            }
+            .Rule => {
+                if cur_y < MARGIN_B + 22 {
+                    pages.push(PageStream { buf: cur_buf })
+                    cur_buf = std.bytes.Bytes.with_capacity(4096)
+                    cur_y = PAGE_H - MARGIN_T
+                }
+                let ry = cur_y - 4
+                let rx2 = PAGE_W - MARGIN_R
+                cur_buf.push_str("0.82 0.85 0.89 RG 0.6 w $MARGIN_L $ry m $rx2 $ry l S\n")
+                cur_y -= 14
+            }
+            .Heading1 => {
+                let fsize: i64 = 16
+                let leading: i64 = 22
+                let fkey = if has_ttf { "/F1" } else { "/F2" }
+                let wrapped = wrap_line_to_width(font_opt, item.text, CONTENT_W_MILLI, fsize, false)
+                let need_h = wrapped.len().to_i64() * leading + 12
+                if cur_y - need_h < MARGIN_B {
+                    pages.push(PageStream { buf: cur_buf })
+                    cur_buf = std.bytes.Bytes.with_capacity(4096)
+                    cur_y = PAGE_H - MARGIN_T
+                }
+                cur_y -= 4
+                for j in 0..wrapped.len() {
+                    cur_y -= leading
+                    draw_text_line(mut cur_buf, font_opt, mut used_gids, fkey, fsize, MARGIN_L, cur_y, "0.08", "0.12", "0.20", true, wrapped[j])
+                }
+                let uy = cur_y - 5
+                let rx2 = PAGE_W - MARGIN_R
+                cur_buf.push_str("0.20 0.42 0.72 RG 1.1 w $MARGIN_L $uy m $rx2 $uy l S\n")
+                cur_y -= 14
+            }
+            .Heading2 => {
+                let fsize: i64 = 13
+                let leading: i64 = 18
+                let fkey = if has_ttf { "/F1" } else { "/F2" }
+                let wrapped = wrap_line_to_width(font_opt, item.text, CONTENT_W_MILLI, fsize, false)
+                let need_h = wrapped.len().to_i64() * leading + 14
+                if cur_y - need_h < MARGIN_B {
+                    pages.push(PageStream { buf: cur_buf })
+                    cur_buf = std.bytes.Bytes.with_capacity(4096)
+                    cur_y = PAGE_H - MARGIN_T
+                }
+                cur_y -= 8
+                for j in 0..wrapped.len() {
+                    cur_y -= leading
+                    draw_text_line(mut cur_buf, font_opt, mut used_gids, fkey, fsize, MARGIN_L, cur_y, "0.12", "0.24", "0.42", true, wrapped[j])
+                }
+                cur_y -= 6
+            }
+            .Heading3 => {
+                let fsize: i64 = 11
+                let leading: i64 = 16
+                let fkey = if has_ttf { "/F1" } else { "/F2" }
+                let wrapped = wrap_line_to_width(font_opt, item.text, CONTENT_W_MILLI, fsize, false)
+                let need_h = wrapped.len().to_i64() * leading + 8
+                if cur_y - need_h < MARGIN_B {
+                    pages.push(PageStream { buf: cur_buf })
+                    cur_buf = std.bytes.Bytes.with_capacity(4096)
+                    cur_y = PAGE_H - MARGIN_T
+                }
+                cur_y -= 5
+                for j in 0..wrapped.len() {
+                    cur_y -= leading
+                    draw_text_line(mut cur_buf, font_opt, mut used_gids, fkey, fsize, MARGIN_L, cur_y, "0.18", "0.22", "0.30", true, wrapped[j])
+                }
+                cur_y -= 4
+            }
+            .Para => {
+                let fsize: i64 = 10
+                let leading: i64 = 15
+                let x = MARGIN_L + item.indent
+                let max_w = (PAGE_W - MARGIN_R - x) * 1000
+                let wrapped = wrap_line_to_width(font_opt, item.text, max_w, fsize, false)
+                for j in 0..wrapped.len() {
+                    if cur_y - leading < MARGIN_B + 14 {
+                        pages.push(PageStream { buf: cur_buf })
+                        cur_buf = std.bytes.Bytes.with_capacity(4096)
+                        cur_y = PAGE_H - MARGIN_T
+                    }
+                    cur_y -= leading
+                    draw_text_line(mut cur_buf, font_opt, mut used_gids, "/F1", fsize, x, cur_y, "0.12", "0.14", "0.18", false, wrapped[j])
+                }
+                cur_y -= 5
+            }
+            .Bullet => {
+                let fsize: i64 = 10
+                let leading: i64 = 15
+                let x_bullet = MARGIN_L + item.indent - 10
+                let pfx_w = measure_text_milli(font_opt, item.prefix, fsize, false)
+                let pfx_pt = (pfx_w + 999) / 1000
+                let x_text = x_bullet + (if pfx_pt > 12 { pfx_pt + 2 } else { 12 })
+                let max_w = (PAGE_W - MARGIN_R - x_text) * 1000
+                let wrapped = wrap_line_to_width(font_opt, item.text, max_w, fsize, false)
+                if wrapped.is_empty() {
+                    wrapped.push("")
+                }
+                for j in 0..wrapped.len() {
+                    if cur_y - leading < MARGIN_B + 14 {
+                        pages.push(PageStream { buf: cur_buf })
+                        cur_buf = std.bytes.Bytes.with_capacity(4096)
+                        cur_y = PAGE_H - MARGIN_T
+                    }
+                    cur_y -= leading
+                    if j == 0 {
+                        draw_text_line(mut cur_buf, font_opt, mut used_gids, "/F1", fsize, x_bullet, cur_y, "0.20", "0.42", "0.72", false, item.prefix)
+                    }
+                    if !wrapped[j].is_empty() {
+                        draw_text_line(mut cur_buf, font_opt, mut used_gids, "/F1", fsize, x_text, cur_y, "0.12", "0.14", "0.18", false, wrapped[j])
+                    }
+                }
+                cur_y -= 3
+            }
+            .Quote => {
+                let fsize: i64 = 10
+                let leading: i64 = 15
+                let x = MARGIN_L + item.indent + 8
+                let max_w = (PAGE_W - MARGIN_R - x) * 1000
+                let wrapped = wrap_line_to_width(font_opt, item.text, max_w, fsize, false)
+                for j in 0..wrapped.len() {
+                    if cur_y - leading < MARGIN_B + 14 {
+                        pages.push(PageStream { buf: cur_buf })
+                        cur_buf = std.bytes.Bytes.with_capacity(4096)
+                        cur_y = PAGE_H - MARGIN_T
+                    }
+                    let bar_x = MARGIN_L + item.indent
+                    let bar_top = cur_y - 2
+                    let bar_bot = cur_y - leading
+                    cur_buf.push_str("0.68 0.75 0.85 RG 2.0 w $bar_x $bar_top m $bar_x $bar_bot l S\n")
+                    cur_y -= leading
+                    draw_text_line(mut cur_buf, font_opt, mut used_gids, "/F1", fsize, x, cur_y, "0.30", "0.35", "0.42", false, wrapped[j])
+                }
+                cur_y -= 5
+            }
+            .CodeLine => {
+                let fsize: i64 = 9
+                let leading: i64 = 13
+                let is_ascii = is_ascii_only(item.text)
+                let fkey = if is_ascii { "/F3" } else { "/F1" }
+                let x = MARGIN_L + item.indent
+                let max_w = (PAGE_W - MARGIN_R - x - 6) * 1000
+                let wrapped = wrap_line_to_width(font_opt, item.text, max_w, fsize, is_ascii)
+                if wrapped.is_empty() {
+                    wrapped.push(" ")
+                }
+                for j in 0..wrapped.len() {
+                    if cur_y - leading < MARGIN_B + 14 {
+                        pages.push(PageStream { buf: cur_buf })
+                        cur_buf = std.bytes.Bytes.with_capacity(4096)
+                        cur_y = PAGE_H - MARGIN_T
+                    }
+                    let bx = MARGIN_L + 4
+                    let bw = PAGE_W - MARGIN_L - MARGIN_R - 8
+                    let by = cur_y - leading - 1
+                    cur_buf.push_str("0.95 0.96 0.98 rg $bx $by $bw $leading re f\n")
+                    cur_y -= leading
+                    draw_text_line(mut cur_buf, font_opt, mut used_gids, fkey, fsize, x, cur_y + 2, "0.15", "0.18", "0.24", false, wrapped[j])
+                }
+            }
+        }
+    }
+    pages.push(PageStream { buf: cur_buf })
+
+    let num_pages = pages.len()
+    let footer_fkey = if has_ttf { "/F1" } else { "/F1" }
+    for p in 0..num_pages {
+        let pno = p + 1
+        let footer = "Page $pno / $num_pages"
+        let rx2 = PAGE_W - MARGIN_R
+        let fy_line = MARGIN_B - 14
+        let fy_text = MARGIN_B - 26
+        pages[p].buf.push_str("0.88 0.90 0.93 RG 0.5 w $MARGIN_L $fy_line m $rx2 $fy_line l S\n")
+        draw_text_line(mut pages[p].buf, font_opt, mut used_gids, footer_fkey, 8, rx2 - 54, fy_text, "0.45", "0.50", "0.58", false, footer)
+    }
+
+    // Compress all page content streams
+    let comp_pages: Vec<Vec<u8>> = Vec.with_capacity(num_pages)
+    for p in 0..num_pages {
+        comp_pages.push(std.compress.deflate.deflate_zlib(pages[p].buf.view_of()))
+    }
+
+    // Build PDF 1.4 object table
+    // With TTF:
+    //  1: Catalog
+    //  2: Pages
+    //  3: Type0 /F1
+    //  4: CIDFontType2
+    //  5: FontDescriptor
+    //  6: FontFile2 (compressed TTF)
+    //  7: ToUnicode CMap
+    //  8: /F2 Helvetica-Bold
+    //  9: /F3 Courier
+    //  10..: Page + Content pairs
+    // Without TTF:
+    //  1: Catalog
+    //  2: Pages
+    //  3: /F1 Helvetica
+    //  4: /F2 Helvetica-Bold
+    //  5: /F3 Courier
+    //  6..: Page + Content pairs
+    let base_page_obj: u64 = if has_ttf { 10 } else { 6 }
+    let total_objs = base_page_obj + num_pages * 2
+    let offsets: Vec<u64> = Vec.with_capacity(total_objs)
+    for _ in 0..total_objs {
+        offsets.push(0)
+    }
+
+    let pdf_out = std.bytes.Bytes.with_capacity(if has_ttf { 131072 } else { 8192 })
+    pdf_out.push_str("%PDF-1.4\n%")
+    pdf_out.push_byte(0xE2)
+    pdf_out.push_byte(0xE3)
+    pdf_out.push_byte(0xCF)
+    pdf_out.push_byte(0xD3)
+    pdf_out.push_byte(10)
+
+    // 1: Catalog
+    offsets[1] = pdf_out.len()
+    pdf_out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    // 2: Pages
+    offsets[2] = pdf_out.len()
+    pdf_out.push_str("2 0 obj\n<< /Type /Pages /Kids [")
+    for p in 0..num_pages {
+        let pobj = base_page_obj + p * 2
+        if p > 0 {
+            pdf_out.push_byte(32)
+        }
+        pdf_out.push_u64(pobj)
+        pdf_out.push_str(" 0 R")
+    }
+    pdf_out.push_str("] /Count $num_pages >>\nendobj\n")
+
+    if font_opt is .Some(font) {
+        let widths_str = build_widths_array(font, used_gids)
+        let tounicode_raw = build_tounicode_cmap(used_gids)
+        let tounicode_comp = std.compress.deflate.deflate_zlib(tounicode_raw)
+        let ttf_comp = std.compress.deflate.deflate_zlib(font.raw)
+        let scale_asc = (font.ascent * 1000) / font.units_per_em
+        let scale_desc = (font.descent * 1000) / font.units_per_em
+        let sx1 = (font.xmin * 1000) / font.units_per_em
+        let sy1 = (font.ymin * 1000) / font.units_per_em
+        let sx2 = (font.xmax * 1000) / font.units_per_em
+        let sy2 = (font.ymax * 1000) / font.units_per_em
+
+        // 3: Type0 /F1
+        offsets[3] = pdf_out.len()
+        pdf_out.push_str("3 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /KhmerSangamMN /Encoding /Identity-H /DescendantFonts [4 0 R] /ToUnicode 7 0 R >>\nendobj\n")
+
+        // 4: CIDFontType2
+        offsets[4] = pdf_out.len()
+        pdf_out.push_str("4 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /KhmerSangamMN /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 5 0 R /DW 500 /W $widths_str /CIDToGIDMap /Identity >>\nendobj\n")
+
+        // 5: FontDescriptor
+        offsets[5] = pdf_out.len()
+        pdf_out.push_str("5 0 obj\n<< /Type /FontDescriptor /FontName /KhmerSangamMN /Flags 32 /FontBBox [$sx1 $sy1 $sx2 $sy2] /ItalicAngle 0 /Ascent $scale_asc /Descent $scale_desc /CapHeight 700 /StemV 80 /FontFile2 6 0 R >>\nendobj\n")
+
+        // 6: FontFile2
+        offsets[6] = pdf_out.len()
+        pdf_out.push_str("6 0 obj\n<< /Length ${ttf_comp.len()} /Length1 ${font.raw.len()} /Filter /FlateDecode >>\nstream\n")
+        pdf_out.push_bytes(ttf_comp)
+        pdf_out.push_str("\nendstream\nendobj\n")
+
+        // 7: ToUnicode
+        offsets[7] = pdf_out.len()
+        pdf_out.push_str("7 0 obj\n<< /Length ${tounicode_comp.len()} /Filter /FlateDecode >>\nstream\n")
+        pdf_out.push_bytes(tounicode_comp)
+        pdf_out.push_str("\nendstream\nendobj\n")
+
+        // 8: /F2 Helvetica-Bold
+        offsets[8] = pdf_out.len()
+        pdf_out.push_str("8 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+        // 9: /F3 Courier
+        offsets[9] = pdf_out.len()
+        pdf_out.push_str("9 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n")
+    } else {
+        // 3: /F1 Helvetica
+        offsets[3] = pdf_out.len()
+        pdf_out.push_str("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+        // 4: /F2 Helvetica-Bold
+        offsets[4] = pdf_out.len()
+        pdf_out.push_str("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+        // 5: /F3 Courier
+        offsets[5] = pdf_out.len()
+        pdf_out.push_str("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n")
+    }
+
+    let font_dict = if has_ttf {
+        "<< /F1 3 0 R /F2 8 0 R /F3 9 0 R >>"
+    } else {
+        "<< /F1 3 0 R /F2 4 0 R /F3 5 0 R >>"
+    }
+
+    for p in 0..num_pages {
+        let pobj = base_page_obj + p * 2
+        let cobj = pobj + 1
+        offsets[pobj] = pdf_out.len()
+        pdf_out.push_str("$pobj 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $PAGE_W $PAGE_H] /Resources << /Font $font_dict >> /Contents $cobj 0 R >>\nendobj\n")
+
+        offsets[cobj] = pdf_out.len()
+        let stream = comp_pages[p]
+        pdf_out.push_str("$cobj 0 obj\n<< /Length ${stream.len()} /Filter /FlateDecode >>\nstream\n")
+        pdf_out.push_bytes(stream)
+        pdf_out.push_str("\nendstream\nendobj\n")
+    }
+
+    let xref_pos = pdf_out.len()
+    pdf_out.push_str("xref\n0 $total_objs\n0000000000 65535 f \n")
+    for i in 1..total_objs {
+        push_xref_entry(mut pdf_out, offsets[i])
+    }
+    pdf_out.push_str("trailer\n<< /Size $total_objs /Root 1 0 R >>\nstartxref\n$xref_pos\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move pdf_out)
+}
+
+pub fn markdown_to_pdf(title: str, md_text: str) -> Vec<u8> needs { std.sys.Fs } {
+    let font_opt = load_system_khmer_font()
+    markdown_to_pdf_with_font(title, md_text, font_opt)
+}
+
+pub fn export_markdown_file_to_pdf(input_path: str, output_path: str) -> u64 needs { std.sys.Fs } fails { TapeError } {
+    let md_text = try { std.sys.Fs.read_text(input_path)? } catch {
+        std.sys.IoError { .. } => fail TapeError { message: "cannot read '$input_path': I/O error" }
+        std.Malformed { .. } => fail TapeError { message: "cannot read '$input_path': invalid UTF-8" }
+    }
+    let fname = try { std.path.file_name(input_path)? } catch {
+        NotFound { .. } => input_path.clone()
+    }
+    let title = if fname.ends_with(".recap.md") && fname.len() > 9 {
+        fname[0..fname.len() - 9].clone()
+    } else if fname.ends_with(".md") && fname.len() > 3 {
+        fname[0..fname.len() - 3].clone()
+    } else {
+        fname.clone()
+    }
+    let pdf_bytes = markdown_to_pdf(title, md_text)
+    try { std.sys.Fs.write_atomic(output_path, pdf_bytes)? } catch {
+        e => fail TapeError { message: "cannot write '$output_path': ${std.text.show(e)}" }
+    }
+    pdf_bytes.len()
+}
