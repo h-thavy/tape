@@ -1,0 +1,20 @@
+Package {
+    name: "tape_blood"
+    version: "0.1.0"
+    entry: "tape_blood.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

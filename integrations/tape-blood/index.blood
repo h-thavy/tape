@@ -1,0 +1,690 @@
+namespace tape_blood
+
+@derive(Copy)
+pub struct IndexStats {
+    pub total: u64
+    pub added: u64
+    pub updated: u64
+    pub skipped: u64
+    pub removed: u64
+    pub elapsed_us: u64
+}
+
+pub struct SearchHit {
+    pub path: str
+    pub name: str
+    pub stem: str
+    pub kind: str
+    pub mtime_ns: i64
+    pub size_bytes: i64
+    pub score: i64
+    pub snippet: str
+}
+
+pub struct TapeSummary {
+    pub stem: str
+    pub audio_file: str
+    pub audio_size: i64
+    pub has_transcript: bool
+    pub has_recap: bool
+    pub transcript_path: str
+    pub recap_path: str
+    pub mtime_ns: i64
+}
+
+pub struct TapeContent {
+    pub stem: str
+    pub kind: str
+    pub path: str
+    pub content: str
+}
+
+priv struct IndexedRow {
+    pub path: str
+    pub name: str
+    pub stem: str
+    pub kind: str
+    pub mtime_ns: i64
+    pub size_bytes: i64
+    pub content: str
+}
+
+pub fn doc_kind_and_stem(name: str) -> Option<(str, str)> {
+    if name.starts_with(".") {
+        return .None
+    }
+    if name.ends_with(".transcript.txt") && name.len() > 15 {
+        return .Some(("transcript", name[0..name.len() - 15].clone()))
+    }
+    if name.ends_with(".recap.md") && name.len() > 9 {
+        return .Some(("recap", name[0..name.len() - 9].clone()))
+    }
+    if name.ends_with(".md") && name.len() > 3 {
+        return .Some(("note", name[0..name.len() - 3].clone()))
+    }
+    if name.ends_with(".txt") && name.len() > 4 {
+        return .Some(("note", name[0..name.len() - 4].clone()))
+    }
+    .None
+}
+
+pub fn audio_stem_if_supported(name: str) -> Option<str> {
+    if name.starts_with(".") {
+        return .None
+    }
+    let lo = ascii_lower(name)
+    let exts: Vec<str> = [".m4a", ".mp3", ".wav", ".ogg", ".flac"]
+    for i in 0..exts.len() {
+        let ext = exts[i]
+        if lo.ends_with(ext) && name.len() > ext.len() {
+            return .Some(name[0..name.len() - ext.len()].clone())
+        }
+    }
+    .None
+}
+
+pub fn open_index_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { TapeError } {
+    let db = try { bsqlite.Database.open_rw_trusted(db_path)? } catch {
+        e => fail TapeError { message: "failed to open index db: ${bsqlite.error_text(e)}" }
+    }
+    if (try { db.exec("PRAGMA journal_mode=WAL;")? }) is .Err(_) { () }
+    if (try { db.exec("PRAGMA synchronous=NORMAL;")? }) is .Err(_) { () }
+    let init_res = try {
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS docs (path TEXT PRIMARY KEY, name TEXT NOT NULL, stem TEXT NOT NULL, kind TEXT NOT NULL, mtime_ns INTEGER NOT NULL, size_bytes INTEGER NOT NULL, blake3 TEXT NOT NULL, content TEXT NOT NULL, indexed_at_ns INTEGER NOT NULL)"
+        )?
+        db.exec("CREATE INDEX IF NOT EXISTS idx_docs_stem ON docs(stem)")?
+        db.exec("CREATE INDEX IF NOT EXISTS idx_docs_mtime ON docs(mtime_ns DESC)")?
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS audio_cache (cache_key TEXT PRIMARY KEY, blake3 TEXT NOT NULL, transcript TEXT NOT NULL, created_at_ns INTEGER NOT NULL)"
+        )?
+    }
+    if init_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail TapeError { message: "failed to initialize index schema: ${bsqlite.error_text(e)}" }
+    }
+    db
+}
+
+priv fn cell_str(row: view bsqlite.OutRow, col: u64) -> str {
+    if row.vals.get_view(col) is .Some(v) {
+        return v.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn cell_i64(row: view bsqlite.OutRow, col: u64) -> i64 {
+    if row.vals.get_view(col) is .Some(v) {
+        return v.as_i64() ?? 0
+    }
+    0
+}
+
+priv fn is_dir_prefix_match(path: str, dir: str) -> bool {
+    if path.len() <= dir.len() + 1 {
+        return false
+    }
+    if !path.starts_with(dir) {
+        return false
+    }
+    path.byte(dir.len()) == 47
+}
+
+pub fn sync_index(mut db: bsqlite.Database, tape_dir: str) -> IndexStats needs { std.sys.Fs, std.sys.Clock } fails { TapeError } {
+    let t0 = std.sys.Clock.now()
+    let entries = try { std.sys.Fs.list(tape_dir)? } catch {
+        e => fail TapeError { message: "cannot list directory '$tape_dir': ${std.text.show(e)}" }
+    }
+
+    let existing = try { db.query("SELECT path, mtime_ns, size_bytes FROM docs")? } catch {
+        e => fail TapeError { message: "failed reading existing docs: ${bsqlite.error_text(e)}" }
+    }
+
+    let cached_meta: Map<str, (i64, i64)> = Map.new()
+    for i in 0..existing.rows.len() {
+        if existing.get(i) is .Some(row) {
+            let p = cell_str(row, 0)
+            let mt = cell_i64(row, 1)
+            let sz = cell_i64(row, 2)
+            cached_meta.insert(move p, (mt, sz))
+        }
+    }
+
+    let seen: Set<str> = Set.new()
+    let added: u64 = 0
+    let updated: u64 = 0
+    let skipped: u64 = 0
+    let removed: u64 = 0
+    let total: u64 = 0
+    let now_ns = std.sys.Clock.wall().ns
+
+    // Collect pending writes outside or perform inside one transaction for maximum speed.
+    let to_upsert: Vec<(str, str, str, str, i64, i64, str, str)> = []
+
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if ent.kind is .Dir {
+            continue
+        }
+        let .Some((kind, stem)) = doc_kind_and_stem(ent.name) else { continue }
+        let full_path = std.path.join(tape_dir, ent.name)
+        let st_res = try { std.sys.Fs.stat(full_path)? }
+        let .Ok(st) = st_res else { continue }
+        if !(st.kind is .File) {
+            continue
+        }
+        total += 1
+        let _ = seen.insert(full_path.clone())
+        let mtime_ns = st.modified.ns
+        let size_bytes = st.len.to_i64()
+
+        if cached_meta.get_view(full_path) is .Some(prev) {
+            if prev.0 == mtime_ns && prev.1 == size_bytes {
+                skipped += 1
+                continue
+            }
+            updated += 1
+        } else {
+            added += 1
+        }
+
+        let raw_res = try { std.sys.Fs.read(full_path)? }
+        let .Ok(raw) = raw_res else { continue }
+        let hash = blake3_hex(raw)
+        let content = std.text.from_utf8_lossy(raw)
+        to_upsert.push((full_path, ent.name.clone(), stem, kind, mtime_ns, size_bytes, hash, content))
+    }
+
+    let to_delete: Vec<str> = []
+    let prev_keys = cached_meta.keys_view()
+    for i in 0..prev_keys.len() {
+        let p = prev_keys[i]
+        if is_dir_prefix_match(p, tape_dir) && !seen.contains(p) {
+            to_delete.push(p.clone())
+        }
+    }
+
+    if !to_upsert.is_empty() || !to_delete.is_empty() {
+        try {
+            db.transaction(|mut tx| {
+                for i in 0..to_upsert.len() {
+                    let (p, nm, stm, knd, mt, sz, h, txt) = to_upsert[i].clone()
+                    let _ = tx.exec_params(
+                        "INSERT OR REPLACE INTO docs (path, name, stem, kind, mtime_ns, size_bytes, blake3, content, indexed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            bsqlite.OwnedVal.text(p),
+                            bsqlite.OwnedVal.text(nm),
+                            bsqlite.OwnedVal.text(stm),
+                            bsqlite.OwnedVal.text(knd),
+                            bsqlite.OwnedVal.Int(mt),
+                            bsqlite.OwnedVal.Int(sz),
+                            bsqlite.OwnedVal.text(h),
+                            bsqlite.OwnedVal.text(txt),
+                            bsqlite.OwnedVal.Int(now_ns),
+                        ],
+                    )?
+                }
+                for i in 0..to_delete.len() {
+                    let _ = tx.exec_params("DELETE FROM docs WHERE path = ?", [bsqlite.OwnedVal.text(to_delete[i])])?
+                    removed += 1
+                }
+                ()
+            })?
+        } catch {
+            e => fail TapeError { message: "failed updating index db: ${bsqlite.error_text(e)}" }
+        }
+    }
+
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000
+    IndexStats { total, added, updated, skipped, removed, elapsed_us }
+}
+
+pub fn upsert_single_doc(
+    mut db: bsqlite.Database,
+    full_path: str,
+    name: str,
+    content: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { TapeError } {
+    let .Some((kind, stem)) = doc_kind_and_stem(name) else { return }
+    let st = try { std.sys.Fs.stat(full_path)? } catch {
+        e => fail TapeError { message: "stat failed for '$full_path': ${std.text.show(e)}" }
+    }
+    let hash = blake3_hex(std.bytes.of_str(content))
+    let now_ns = std.sys.Clock.wall().ns
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO docs (path, name, stem, kind, mtime_ns, size_bytes, blake3, content, indexed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(full_path),
+                bsqlite.OwnedVal.text(name),
+                bsqlite.OwnedVal.text(stem),
+                bsqlite.OwnedVal.text(kind),
+                bsqlite.OwnedVal.Int(st.modified.ns),
+                bsqlite.OwnedVal.Int(st.len.to_i64()),
+                bsqlite.OwnedVal.text(hash),
+                bsqlite.OwnedVal.text(content),
+                bsqlite.OwnedVal.Int(now_ns),
+            ],
+        )?
+    } catch {
+        e => fail TapeError { message: "failed upserting doc: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn lookup_audio_cache(mut db: bsqlite.Database, cache_key: str) -> Option<str> needs { std.sys.Fs } {
+    let res = try {
+        db.query_params("SELECT transcript FROM audio_cache WHERE cache_key = ?", [bsqlite.OwnedVal.text(cache_key)])?
+    }
+    let .Ok(rs) = res else { return .None }
+    if rs.get(0) is .Some(row) {
+        let txt = cell_str(row, 0)
+        if !txt.is_empty() {
+            return .Some(txt)
+        }
+    }
+    .None
+}
+
+pub fn store_audio_cache(
+    mut db: bsqlite.Database,
+    cache_key: str,
+    audio_hash: str,
+    transcript: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let res = try {
+        db.exec_params(
+            "INSERT OR REPLACE INTO audio_cache (cache_key, blake3, transcript, created_at_ns) VALUES (?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(cache_key),
+                bsqlite.OwnedVal.text(audio_hash),
+                bsqlite.OwnedVal.text(transcript),
+                bsqlite.OwnedVal.Int(now_ns),
+            ],
+        )?
+    }
+    if res is .Err(_) { () }
+}
+
+priv fn split_query_tokens(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = q.trim().split(" ")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn make_snippet(content: str, hit_line: str, needle: str) -> str {
+    let base = if !hit_line.trim().is_empty() {
+        hit_line.trim()
+    } else {
+        // Fallback: find first occurrence of needle in content or first non-empty lines
+        let lo_c = ascii_lower(content)
+        let lo_n = ascii_lower(needle)
+        let pos_opt: Option<u64> = if !lo_n.is_empty() { try { lo_c.find(lo_n)? } } else { .None }
+        match pos_opt {
+            .Some(pos) => {
+                let start = content.floor_char_boundary(if pos > 60 { pos - 60 } else { 0 })
+                let end = content.floor_char_boundary(if pos + 140 < content.len() { pos + 140 } else { content.len() })
+                let mid = content[start..end].trim().replace("\n", " ")
+                if start > 0 { "...$mid..." } else { mid }
+            }
+            .None => {
+                let head = truncate_chars(content.trim().replace("\n", " "), 160)
+                head
+            }
+        }
+    }
+    let clean = truncate_chars(base.replace("\r", ""), 180)
+    if !needle.is_empty() {
+        let lo_b = ascii_lower(clean)
+        let lo_n = ascii_lower(needle)
+        if (try { lo_b.find(lo_n)? }) is .Ok(pos) {
+            if pos + needle.len() <= clean.len() {
+                let s = clean.floor_char_boundary(pos)
+                let e = clean.floor_char_boundary(pos + needle.len())
+                if e > s {
+                    return "${clean[0..s]}[${clean[s..e]}]${clean[e..clean.len()]}"
+                }
+            }
+        }
+    }
+    clean
+}
+
+priv fn score_doc(
+    mut matcher: fuzzy.Matcher,
+    doc: IndexedRow,
+    query: str,
+    q_lower: str,
+    tokens: [str],
+) -> Option<(i64, str)> {
+    if q_lower.is_empty() {
+        let snip = make_snippet(doc.content, "", "")
+        return .Some((1, snip))
+    }
+
+    let name_lower = ascii_lower(doc.name)
+    let score: i64 = 0
+    let matched_any = false
+    let best_line = ""
+    let highlight_needle = query.clone()
+
+    // 1. Exact UTF-8 substring on filename & stem
+    if name_lower.contains(q_lower) {
+        score += 12000
+        matched_any = true
+    }
+
+    // 2. Fuzzy match on filename/stem using Blood's fuzzy.Matcher
+    if matcher.score_only(query, doc.name) is .Some(fs) {
+        score += fs * 4 + 500
+        matched_any = true
+    }
+
+    // 3. Direct UTF-8 substring & multi-token scoring across lines (Khmer-friendly!)
+    let lines = doc.content.lines()
+    let best_line_score: i64 = -1
+    let full_hits: i64 = 0
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let line_lo = ascii_lower(line)
+        let lscore: i64 = 0
+
+        if line_lo.contains(q_lower) {
+            lscore += 10000
+            full_hits += 1
+            matched_any = true
+        }
+
+        let tok_hits: i64 = 0
+        for t in 0..tokens.len() {
+            if line_lo.contains(tokens[t]) {
+                tok_hits += 1
+                lscore += 2000
+                if highlight_needle == query && !tokens[t].is_empty() && !line_lo.contains(q_lower) {
+                    highlight_needle = tokens[t].clone()
+                }
+            }
+        }
+        if tok_hits == tokens.len().to_i64() && tokens.len() > 1 {
+            lscore += 4000
+            matched_any = true
+        } else if tok_hits > 0 {
+            matched_any = true
+        }
+
+        // Also check fuzzy.Matcher on short/medium lines when ASCII/mixed
+        if lscore == 0 && line.len() <= 320 {
+            if matcher.score_only(query, line) is .Some(ls) {
+                if ls > 20 {
+                    lscore += ls * 2
+                    matched_any = true
+                }
+            }
+        }
+
+        if lscore > best_line_score {
+            best_line_score = lscore
+            best_line = line
+        }
+    }
+
+    if best_line_score > 0 {
+        score += best_line_score + full_hits * 200
+    }
+
+    // Prefer recap slightly over raw transcript when scores tie closely
+    if matched_any && doc.kind == "recap" {
+        score += 150
+    }
+
+    if !matched_any || score <= 0 {
+        return .None
+    }
+
+    let snip = make_snippet(doc.content, best_line, highlight_needle)
+    .Some((score, snip))
+}
+
+pub fn load_indexed_docs(mut db: bsqlite.Database, dir_filter: Option<str>) -> Vec<IndexedRow> needs { std.sys.Fs } fails { TapeError } {
+    let rs = try {
+        db.query("SELECT path, name, stem, kind, mtime_ns, size_bytes, content FROM docs ORDER BY mtime_ns DESC")?
+    } catch {
+        e => fail TapeError { message: "failed querying docs: ${bsqlite.error_text(e)}" }
+    }
+    let out: Vec<IndexedRow> = Vec.with_capacity(rs.rows.len())
+    for i in 0..rs.rows.len() {
+        if rs.get(i) is .Some(row) {
+            let p = cell_str(row, 0)
+            if dir_filter is .Some(dir) {
+                if !is_dir_prefix_match(p, dir) {
+                    continue
+                }
+            }
+            out.push(IndexedRow {
+                path: p,
+                name: cell_str(row, 1),
+                stem: cell_str(row, 2),
+                kind: cell_str(row, 3),
+                mtime_ns: cell_i64(row, 4),
+                size_bytes: cell_i64(row, 5),
+                content: cell_str(row, 6),
+            })
+        }
+    }
+    out
+}
+
+pub fn search_docs_in_memory(
+    docs: [IndexedRow],
+    query: str,
+    limit: u64,
+) -> Vec<SearchHit> {
+    let q_trim = query.trim()
+    let q_lower = ascii_lower(q_trim)
+    let tokens = split_query_tokens(q_lower)
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+
+    let hits: Vec<SearchHit> = []
+    for i in 0..docs.len() {
+        if score_doc(mut matcher, docs[i], q_trim, q_lower, tokens) is .Some((sc, snip)) {
+            hits.push(SearchHit {
+                path: docs[i].path.clone(),
+                name: docs[i].name.clone(),
+                stem: docs[i].stem.clone(),
+                kind: docs[i].kind.clone(),
+                mtime_ns: docs[i].mtime_ns,
+                size_bytes: docs[i].size_bytes,
+                score: sc,
+                snippet: snip,
+            })
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else if a.mtime_ns > b.mtime_ns {
+            Ordering.Less
+        } else if a.mtime_ns < b.mtime_ns {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+
+    if limit > 0 && hits.len() > limit {
+        return hits.slice(0, limit)
+    }
+    hits
+}
+
+pub fn search_docs(
+    mut db: bsqlite.Database,
+    dir_filter: Option<str>,
+    query: str,
+    limit: u64,
+) -> Vec<SearchHit> needs { std.sys.Fs } fails { TapeError } {
+    let docs = load_indexed_docs(mut db, dir_filter)?
+    search_docs_in_memory(docs, query, limit)
+}
+
+pub fn list_tapes(
+    mut db: bsqlite.Database,
+    tape_dir: str,
+    limit: u64,
+) -> Vec<TapeSummary> needs { std.sys.Fs, std.sys.Clock } fails { TapeError } {
+    let _ = sync_index(mut db, tape_dir)?
+    let docs = load_indexed_docs(mut db, .Some(tape_dir.clone()))?
+
+    let by_stem: Map<str, TapeSummary> = Map.new()
+
+    let entries = try { std.sys.Fs.list(tape_dir)? } catch {
+        e => fail TapeError { message: "cannot list directory '$tape_dir': ${std.text.show(e)}" }
+    }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if ent.kind is .Dir {
+            continue
+        }
+        if audio_stem_if_supported(ent.name) is .Some(stem) {
+            let full_path = std.path.join(tape_dir, ent.name)
+            let st_res = try { std.sys.Fs.stat(full_path)? }
+            if st_res is .Ok(st) {
+                by_stem.insert(
+                    stem.clone(),
+                    TapeSummary {
+                        stem,
+                        audio_file: ent.name.clone(),
+                        audio_size: st.len.to_i64(),
+                        has_transcript: false,
+                        has_recap: false,
+                        transcript_path: "",
+                        recap_path: "",
+                        mtime_ns: st.modified.ns,
+                    },
+                )
+            }
+        }
+    }
+
+    for i in 0..docs.len() {
+        let d = docs[i]
+        let cur = match by_stem.get_cloned(d.stem) {
+            .Some(s) => s
+            .None => TapeSummary {
+                stem: d.stem.clone(),
+                audio_file: "",
+                audio_size: 0,
+                has_transcript: false,
+                has_recap: false,
+                transcript_path: "",
+                recap_path: "",
+                mtime_ns: d.mtime_ns,
+            }
+        }
+        if d.kind == "transcript" {
+            cur.has_transcript = true
+            cur.transcript_path = d.path.clone()
+        } else if d.kind == "recap" {
+            cur.has_recap = true
+            cur.recap_path = d.path.clone()
+        } else if cur.recap_path.is_empty() && cur.transcript_path.is_empty() {
+            cur.recap_path = d.path.clone()
+        }
+        if d.mtime_ns > cur.mtime_ns {
+            cur.mtime_ns = d.mtime_ns
+        }
+        by_stem.insert(d.stem.clone(), move cur)
+    }
+
+    let list: Vec<TapeSummary> = []
+    let keys = by_stem.keys_view()
+    for i in 0..keys.len() {
+        if by_stem.get_cloned(keys[i]) is .Some(item) {
+            list.push(move item)
+        }
+    }
+
+    list.sort_by(|a, b| {
+        if a.mtime_ns > b.mtime_ns {
+            Ordering.Less
+        } else if a.mtime_ns < b.mtime_ns {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+
+    if limit > 0 && list.len() > limit {
+        return list.slice(0, limit)
+    }
+    list
+}
+
+pub fn read_tape(
+    mut db: bsqlite.Database,
+    tape_dir: str,
+    name: str,
+    kind_pref: str,
+) -> TapeContent needs { std.sys.Fs, std.sys.Clock } fails { TapeError } {
+    let _ = sync_index(mut db, tape_dir)?
+    let docs = load_indexed_docs(mut db, .Some(tape_dir.clone()))?
+    let target = name.trim()
+    let target_lo = ascii_lower(target)
+    let want_kind = ascii_lower(kind_pref.trim())
+
+    // Pass 1: exact stem or exact filename match
+    let best_idx: Option<u64> = .None
+    let best_score: i64 = -1
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+
+    for i in 0..docs.len() {
+        let d = docs[i]
+        let stem_lo = ascii_lower(d.stem)
+        let name_lo = ascii_lower(d.name)
+        let s: i64 = 0
+        if stem_lo == target_lo || name_lo == target_lo {
+            s += 100000
+        } else if stem_lo.contains(target_lo) || name_lo.contains(target_lo) {
+            s += 20000
+        } else if matcher.score_only(target, d.stem) is .Some(fs) {
+            s += fs * 10
+        } else {
+            continue
+        }
+
+        if !want_kind.is_empty() && d.kind == want_kind {
+            s += 5000
+        } else if want_kind.is_empty() && d.kind == "recap" {
+            s += 500
+        }
+
+        if s > best_score {
+            best_score = s
+            best_idx = .Some(i)
+        }
+    }
+
+    let .Some(idx) = best_idx else {
+        fail TapeError { message: "tape not found matching '$name'" }
+    }
+    let found = docs[idx]
+    TapeContent {
+        stem: found.stem.clone(),
+        kind: found.kind.clone(),
+        path: found.path.clone(),
+        content: found.content.clone(),
+    }
+}

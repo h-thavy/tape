@@ -1,0 +1,259 @@
+namespace tape_blood
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_STT_MODEL: str = "gemini-4-helium"
+pub const DEFAULT_RECAP_MODEL: str = "gemini-3.5-flash"
+pub const DEFAULT_THINKING_LEVEL: str = "off"
+pub const DEFAULT_CHUNK_SECONDS: f64 = 90.0
+pub const DEFAULT_TZ_OFFSET_HOURS: i64 = 7
+
+@derive(std.Eq, std.Show)
+pub struct TapeError {
+    pub message: str
+}
+
+pub struct TapeConfig {
+    pub tape_dir: str
+    pub db_path: str
+    pub gemini_key: str
+    pub stt_model: str
+    pub recap_model: str
+    pub thinking_level: str
+    pub chunk_seconds: f64
+    pub ffmpeg: str
+    pub tz_offset_hours: i64
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn trim_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t
+}
+
+pub fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == 47 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    let p = path.trim()
+    if p == "~" {
+        return std.sys.Env.var("HOME") ?? p
+    }
+    if p.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return std.path.join(strip_trailing_slashes(home), p[2..p.len()].clone())
+            }
+        }
+    }
+    p
+}
+
+pub fn resolve_tape_dir(dir_opt: Option<str>) -> str needs { std.sys.Env } {
+    if dir_opt is .Some(d) {
+        let trimmed = d.trim()
+        if !trimmed.is_empty() {
+            return strip_trailing_slashes(expand_home(trimmed))
+        }
+    }
+    if std.sys.Env.var("TAPE_DIR") is .Some(env_dir) {
+        let trimmed = env_dir.trim()
+        if !trimmed.is_empty() {
+            return strip_trailing_slashes(expand_home(trimmed))
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(strip_trailing_slashes(home), "Documents/Tape")
+}
+
+pub fn resolve_db_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TAPE_BLOOD_DB") is .Some(db) {
+        let trimmed = db.trim()
+        if !trimmed.is_empty() {
+            return expand_home(trimmed)
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(strip_trailing_slashes(home), ".local/state/tape-blood/index.db")
+}
+
+pub fn parse_env_text(text: str, mut values: Map<str, str>) {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let eq = try { line.find("=")? } catch { NotFound { .. } => continue }
+        let key = line[0..eq].trim()
+        if key.is_empty() {
+            continue
+        }
+        if !values.contains(key) {
+            let val = trim_quotes(line[eq + 1..line.len()].clone())
+            values.insert(move key, move val)
+        }
+    }
+}
+
+pub fn load_env_map() -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let values: Map<str, str> = Map.new()
+    let paths: Vec<str> = [".env"]
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            paths.push(std.path.join(home, ".config/sttkhmerbot/.env"))
+        }
+    }
+    for i in 0..paths.len() {
+        let text_opt: Option<str> = try { std.sys.Fs.read_text(paths[i])? }
+        if text_opt is .Some(text) {
+            parse_env_text(text, mut values)
+        }
+    }
+    values
+}
+
+pub fn load_gemini_key() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("GEMINI_API_KEY") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let env_map = load_env_map()
+    if env_map.get_view("GEMINI_API_KEY") is .Some(v) {
+        return v.trim()
+    }
+    ""
+}
+
+pub fn resolve_ffmpeg(env_map: Map<str, str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("FFMPEG") is .Some(v) {
+        if !v.trim().is_empty() {
+            return v.trim()
+        }
+    }
+    if env_map.get_view("FFMPEG") is .Some(v) {
+        if !v.trim().is_empty() {
+            return v.trim()
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let local_ff = std.path.join(home, ".local/bin/ffmpeg")
+            let ex = try { std.sys.Fs.exists(local_ff)? }
+            if ex is .Ok(true) {
+                return local_ff
+            }
+        }
+    }
+    "ffmpeg"
+}
+
+pub fn load_config(dir_opt: Option<str>) -> TapeConfig needs { std.sys.Env, std.sys.Fs } {
+    let env_map = load_env_map()
+    let gemini_key = load_gemini_key()
+    let stt_model = match std.sys.Env.var("GEMINI_STT_MODEL") {
+        .Some(v) if !v.trim().is_empty() => v.trim()
+        _ => match env_map.get_view("GEMINI_STT_MODEL") {
+            .Some(v) if !v.trim().is_empty() => v.trim()
+            _ => DEFAULT_STT_MODEL.clone()
+        }
+    }
+    let recap_model = match std.sys.Env.var("GEMINI_SUMMARY_MODEL") {
+        .Some(v) if !v.trim().is_empty() => v.trim()
+        _ => match env_map.get_view("GEMINI_SUMMARY_MODEL") {
+            .Some(v) if !v.trim().is_empty() => v.trim()
+            _ => DEFAULT_RECAP_MODEL.clone()
+        }
+    }
+    TapeConfig {
+        tape_dir: resolve_tape_dir(dir_opt),
+        db_path: resolve_db_path(),
+        gemini_key,
+        stt_model,
+        recap_model,
+        thinking_level: DEFAULT_THINKING_LEVEL.clone(),
+        chunk_seconds: DEFAULT_CHUNK_SECONDS,
+        ffmpeg: resolve_ffmpeg(env_map),
+        tz_offset_hours: DEFAULT_TZ_OFFSET_HOURS,
+    }
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        out.push_hex(digest[i].to_u64(), 2, std.enc.Case.Lower)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let byte_end: u64 = 0
+    while byte_end < s.len() && count < max_chars {
+        let dec = std.text.decode_char(s, byte_end)
+        if dec.len == 0 {
+            break
+        }
+        byte_end += dec.len
+        count += 1
+    }
+    s[0..byte_end].clone()
+}
+
+pub fn scrub_key(key: str, text: str) -> str {
+    if key.is_empty() {
+        return text.clone()
+    }
+    text.replace(key, "[REDACTED]")
+}
+
+priv fn push_2d(mut out: std.bytes.Bytes, v: i64) {
+    let n = if v < 0 { 0 } else if v > 99 { 99 } else { v }
+    out.push_byte((48 + n / 10).to_u8())
+    out.push_byte((48 + n % 10).to_u8())
+}
+
+pub fn format_timestamp_ns(ns: i64, tz_offset_hours: i64) -> str {
+    if ns <= 0 {
+        return "unknown"
+    }
+    let ts = std.time.Timestamp { ns }
+    let dt = std.time.at_offset(ts, tz_offset_hours * 3600)
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_i64(dt.date.year.to_i64())
+    out.push_byte(45)
+    push_2d(mut out, dt.date.month.to_i64())
+    out.push_byte(45)
+    push_2d(mut out, dt.date.day.to_i64())
+    out.push_byte(32)
+    push_2d(mut out, dt.time.hour.to_i64())
+    out.push_byte(58)
+    push_2d(mut out, dt.time.minute.to_i64())
+    out.to_str() ?? "unknown"
+}

@@ -1,0 +1,174 @@
+namespace tape_blood
+
+pub fn companion_paths(audio_path: str) -> Option<(str, str, str, str)> {
+    let fname = try { std.path.file_name(audio_path)? } catch {
+        NotFound { .. } => audio_path.clone()
+    }
+    let .Some(stem) = audio_stem_if_supported(fname) else { return .None }
+    let parent = try { std.path.parent(audio_path)? } catch {
+        NotFound { .. } => "."
+    }
+    let base = std.path.join(parent, stem)
+    .Some((stem, "$base.transcript.txt", "$base.recap.md", "$base.pdf"))
+}
+
+pub fn process_audio_if_needed(
+    cfg: TapeConfig,
+    mut db: bsqlite.Database,
+    audio_path: str,
+    emit_pdf: bool,
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { TapeError } {
+    let .Some((stem, transcript_path, recap_path, pdf_path)) = companion_paths(audio_path) else {
+        return false
+    }
+
+    let has_tr = (try { std.sys.Fs.exists(transcript_path)? }) is .Ok(true)
+    let has_rc = (try { std.sys.Fs.exists(recap_path)? }) is .Ok(true)
+    let has_pdf = !emit_pdf || ((try { std.sys.Fs.exists(pdf_path)? }) is .Ok(true))
+    if has_tr && has_rc && has_pdf {
+        return false
+    }
+
+    // Confirm regular non-empty file and wait briefly for write stability
+    let st1_res = try { std.sys.Fs.stat(audio_path)? }
+    let .Ok(st1) = st1_res else { return false }
+    if !(st1.kind is .File) || st1.len == 0 {
+        return false
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+    let st2_res = try { std.sys.Fs.stat(audio_path)? }
+    let .Ok(st2) = st2_res else { return false }
+    if st2.len != st1.len {
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+    }
+
+    let transcript = if has_tr {
+        try { std.sys.Fs.read_text(transcript_path)? } catch {
+            std.sys.IoError { .. } => fail TapeError { message: "failed reading existing transcript '$transcript_path'" }
+            std.Malformed { .. } => fail TapeError { message: "invalid UTF-8 in '$transcript_path'" }
+        }
+    } else {
+        std.sys.Stdio.eprintln("[tape-blood] transcribing: $stem")
+        let t = transcribe_audio_file_cached(cfg, mut db, audio_path)?
+        let wr = try { std.sys.Fs.write_atomic(transcript_path, std.bytes.of_str(t))? }
+        if wr is .Err(_) {
+            fail TapeError { message: "failed writing '$transcript_path'" }
+        }
+        upsert_single_doc(mut db, transcript_path, "$stem.transcript.txt", t)?
+        t
+    }
+
+    if !has_rc {
+        std.sys.Stdio.eprintln("[tape-blood] generating recap: $stem")
+        let recap = gemini_generate_recap(cfg, transcript)?
+        let wr = try { std.sys.Fs.write_atomic(recap_path, std.bytes.of_str(recap))? }
+        if wr is .Err(_) {
+            fail TapeError { message: "failed writing '$recap_path'" }
+        }
+        upsert_single_doc(mut db, recap_path, "$stem.recap.md", recap)?
+    }
+
+    if emit_pdf && ((try { std.sys.Fs.exists(pdf_path)? }) is .Ok(false)) {
+        std.sys.Stdio.eprintln("[tape-blood] exporting pdf: $stem")
+        let _ = export_markdown_file_to_pdf(recap_path, pdf_path)?
+    }
+    true
+}
+
+pub fn scan_pending_audio(
+    cfg: TapeConfig,
+    mut db: bsqlite.Database,
+    emit_pdf: bool,
+) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { TapeError } {
+    let entries = try { std.sys.Fs.list(cfg.tape_dir)? } catch {
+        e => fail TapeError { message: "cannot list '${cfg.tape_dir}': ${std.text.show(e)}" }
+    }
+    let processed: u64 = 0
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if ent.kind is .Dir {
+            continue
+        }
+        if audio_stem_if_supported(ent.name).is_none() {
+            continue
+        }
+        let full = std.path.join(cfg.tape_dir, ent.name)
+        let res = try { process_audio_if_needed(cfg, mut db, full, emit_pdf)? }
+        match res {
+            .Ok(did) => if did { processed += 1 }
+            .Err(err) => std.sys.Stdio.eprintln("[tape-blood] error processing ${ent.name}: ${err.message}")
+        }
+    }
+    processed
+}
+
+pub fn run_watcher(
+    cfg: TapeConfig,
+    emit_pdf: bool,
+) needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { TapeError } {
+    let db = open_index_db(cfg.db_path)?
+    let init_res = try {
+        let _ = sync_index(mut db, cfg.tape_dir)?
+        let _ = scan_pending_audio(cfg, mut db, emit_pdf)?
+    }
+    if init_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+
+    let wcfg = watch.Config.new()
+    wcfg.coalesce_ms = 500
+    let w = try { watch.Watch.open(move wcfg)? } catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail TapeError { message: "failed opening file watcher: ${std.text.show(e)}" }
+        }
+    }
+
+    if w.attach(cfg.tape_dir).is_none() {
+        watch.Watch.close(move w)
+        bsqlite.Database.close(move db)
+        fail TapeError { message: "failed attaching watcher to '${cfg.tape_dir}'" }
+    }
+
+    std.sys.Stdio.eprintln("[tape-blood] watching ${cfg.tape_dir} (pdf=$emit_pdf)")
+
+    let events: Vec<watch.Event> = []
+    loop {
+        events.clear()
+        let n = match (try { w.next_batch(mut events, 1000)? }) {
+            .Ok(count) => count
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[tape-blood] watch error: ${std.text.show(e)}")
+                break
+            }
+        }
+        for i in 0..n {
+            let ev = events[i]
+            match ev.kind {
+                .Create | .Update => {
+                    let fname = try { std.path.file_name(ev.path)? } catch {
+                        NotFound { .. } => ev.path.clone()
+                    }
+                    if audio_stem_if_supported(fname).is_some() {
+                        let res = try { process_audio_if_needed(cfg, mut db, ev.path, emit_pdf)? }
+                        if res is .Err(err) {
+                            std.sys.Stdio.eprintln("[tape-blood] error processing $fname: ${err.message}")
+                        }
+                    } else if doc_kind_and_stem(fname).is_some() {
+                        if (try { sync_index(mut db, cfg.tape_dir)? }) is .Err(err) {
+                            std.sys.Stdio.eprintln("[tape-blood] sync warning: ${err.message}")
+                        }
+                    }
+                }
+                .Delete => {
+                    if (try { sync_index(mut db, cfg.tape_dir)? }) is .Err(err) {
+                        std.sys.Stdio.eprintln("[tape-blood] sync warning: ${err.message}")
+                    }
+                }
+            }
+        }
+    }
+    watch.Watch.close(move w)
+    bsqlite.Database.close(move db)
+}

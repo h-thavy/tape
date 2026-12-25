@@ -1,0 +1,235 @@
+namespace tape_blood
+
+priv fn make_test_dir(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+    let dir = "/tmp/tape-blood-test-$tag-$pid-$nonce"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn make_test_cfg(tape_dir: str, db_path: str) -> TapeConfig {
+    TapeConfig {
+        tape_dir: tape_dir.clone(),
+        db_path: db_path.clone(),
+        gemini_key: "",
+        stt_model: DEFAULT_STT_MODEL.clone(),
+        recap_model: DEFAULT_RECAP_MODEL.clone(),
+        thinking_level: DEFAULT_THINKING_LEVEL.clone(),
+        chunk_seconds: DEFAULT_CHUNK_SECONDS,
+        ffmpeg: "ffmpeg",
+        tz_offset_hours: DEFAULT_TZ_OFFSET_HOURS,
+    }
+}
+
+test "doc_kind_and_stem and audio_stem" {
+    assert doc_kind_and_stem("Customer Demo.transcript.txt") == .Some(("transcript", "Customer Demo"))
+    assert doc_kind_and_stem("Customer Demo.recap.md") == .Some(("recap", "Customer Demo"))
+    assert doc_kind_and_stem("Notes.md") == .Some(("note", "Notes"))
+    assert doc_kind_and_stem(".hidden.md") == .None
+    assert doc_kind_and_stem("recording.m4a") == .None
+
+    assert audio_stem_if_supported("Meeting.M4A") == .Some("Meeting")
+    assert audio_stem_if_supported("Voice.ogg") == .Some("Voice")
+    assert audio_stem_if_supported("Call.mp3") == .Some("Call")
+    assert audio_stem_if_supported("Raw.wav") == .Some("Raw")
+    assert audio_stem_if_supported("notes.txt") == .None
+}
+
+test "bsqlite incremental index, search, list, read, and audio cache" {
+    provide { std.sys.Host } {
+        let dir = try { make_test_dir("idx")? } catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+
+        let tape_dir = std.path.join(dir, "tape")
+        let db_path = std.path.join(dir, "index.db")
+        let _ = try { std.sys.Fs.make_dir_all(tape_dir)? }
+
+        let tr_path = std.path.join(tape_dir, "Sakura Sync.transcript.txt")
+        let rc_path = std.path.join(tape_dir, "Sakura Sync.recap.md")
+        let m4a_path = std.path.join(tape_dir, "Sakura Sync.m4a")
+        let _ = try {
+            std.sys.Fs.write_atomic(tr_path, std.bytes.of_str("[00:05] Discussed Khmer OCR pipeline and Sakura accounting sync.\n"))?
+            std.sys.Fs.write_atomic(rc_path, std.bytes.of_str("# Sakura Sync\n\n## សង្ខេប\n- បានពិភាក្សាអំពីប្រព័ន្ធ Sakura AI Accounting និងកាលវិភាគដាក់ឱ្យប្រើប្រាស់។\n"))?
+            std.sys.Fs.write_atomic(m4a_path, [0, 0, 0, 20, 102, 116, 121, 112, 77, 52, 65, 32])?
+        }
+
+        let db = try { open_index_db(db_path)? } catch { _ => { assert false; return } }
+
+        // Cold index
+        let st1 = try { sync_index(mut db, tape_dir)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        assert st1.total == 2
+        assert st1.added == 2
+        assert st1.skipped == 0
+
+        // Incremental re-index skips unchanged files
+        let st2 = try { sync_index(mut db, tape_dir)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        assert st2.total == 2
+        assert st2.added == 0
+        assert st2.updated == 0
+        assert st2.skipped == 2
+
+        // Khmer UTF-8 search
+        let kh_hits = try { search_docs(mut db, .Some(tape_dir.clone()), "ប្រព័ន្ធ", 5)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        assert kh_hits.len() == 1
+        assert kh_hits[0].kind == "recap"
+        assert kh_hits[0].snippet.contains("[ប្រព័ន្ធ]")
+
+        // English fuzzy/token search
+        let en_hits = try { search_docs(mut db, .Some(tape_dir.clone()), "Sakura OCR", 5)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        assert en_hits.len() >= 1
+
+        // list_tapes & read_tape
+        let tapes = try { list_tapes(mut db, tape_dir, 10)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        assert tapes.len() == 1
+        assert tapes[0].stem == "Sakura Sync"
+        assert tapes[0].has_transcript
+        assert tapes[0].has_recap
+
+        let rc_read = try { read_tape(mut db, tape_dir, "Sakura", "recap")? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        assert rc_read.kind == "recap"
+        assert rc_read.content.contains("សង្ខេប")
+
+        let tr_read = try { read_tape(mut db, tape_dir, "Sakura", "transcript")? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        assert tr_read.kind == "transcript"
+        assert tr_read.content.contains("Khmer OCR")
+
+        // Audio BLAKE3 cache roundtrip
+        store_audio_cache(mut db, "k1", "h1", "cached khmer transcript")
+        assert lookup_audio_cache(mut db, "k1") == .Some("cached khmer transcript")
+        assert lookup_audio_cache(mut db, "missing") == .None
+
+        // Delete one doc and verify removal on sync
+        let _ = try { std.sys.Fs.remove(tr_path)? }
+        let st3 = try { sync_index(mut db, tape_dir)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        assert st3.total == 1
+        assert st3.removed == 1
+
+        bsqlite.Database.close(move db)
+    }
+}
+
+test "pdf export validates with pdf.parse_doc and pdf.check_doc (fallback + system Khmer TTF + pagination)" {
+    provide { std.sys.Host } {
+        let md_sample = "# Weekly Engineering Recap\n\n## សង្ខេប / Summary\n\n- បានពិភាក្សាអំពីប្រព័ន្ធ Sakura AI Accounting និង GDT e-Filing.\n- Native Blood PDF exporter runs in under 5 ms.\n\n> Quoted action item from meeting.\n\n---\n\n```blood\nlet x = 42\n```\n"
+
+        // 1. Helvetica Type1 fallback
+        let fb_pdf = markdown_to_pdf_with_font("Weekly Recap", md_sample, .None)
+        let fb_doc = try { pdf.parse_doc(fb_pdf)? } catch { _ => { assert false; return } }
+        let fb_chk = try { pdf.check_doc(fb_pdf, mut fb_doc)? } catch { _ => { assert false; return } }
+        assert fb_chk.pages == 1
+        assert fb_chk.objects >= 7
+
+        // 2. Khmer + Latin (loads macOS Khmer Sangam MN.ttf when present, else clean fallback)
+        let kh_pdf = markdown_to_pdf("Khmer Recap", md_sample)
+        let kh_doc = try { pdf.parse_doc(kh_pdf)? } catch { _ => { assert false; return } }
+        let kh_chk = try { pdf.check_doc(kh_pdf, mut kh_doc)? } catch { _ => { assert false; return } }
+        assert kh_chk.pages == 1
+        assert kh_chk.objects >= 7
+
+        // 3. Multi-page pagination check
+        let long_md = std.bytes.Bytes.new()
+        long_md.push_str("# Long Meeting Notes\n\n")
+        for i in 0..90 {
+            long_md.push_str("- Action item #$i: verify Blood native indexing, search, and Khmer Unicode PDF layout.\n")
+        }
+        let multi_pdf = markdown_to_pdf_with_font("Long Notes", long_md.to_str() ?? "", .None)
+        let multi_doc = try { pdf.parse_doc(multi_pdf)? } catch { _ => { assert false; return } }
+        let multi_chk = try { pdf.check_doc(multi_pdf, mut multi_doc)? } catch { _ => { assert false; return } }
+        assert multi_chk.pages >= 2
+    }
+}
+
+test "mcp json-rpc initialize, tools/list, and tools/call" {
+    provide { std.sys.Host } {
+        let dir = try { make_test_dir("mcp")? } catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+
+        let tape_dir = std.path.join(dir, "tape")
+        let db_path = std.path.join(dir, "index.db")
+        let _ = try { std.sys.Fs.make_dir_all(tape_dir)? }
+
+        let rc_path = std.path.join(tape_dir, "Demo Meeting.recap.md")
+        let out_pdf = std.path.join(dir, "demo.pdf")
+        let _ = try {
+            std.sys.Fs.write_atomic(rc_path, std.bytes.of_str("# Demo Meeting\n\n## Summary\n- Tested MCP server in Blood.\n"))?
+        }
+
+        let cfg = make_test_cfg(tape_dir, db_path)
+        let db = try { open_index_db(db_path)? } catch { _ => { assert false; return } }
+
+        // initialize
+        let init_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert init_r is .Some(s) && s.contains("\"protocolVersion\":\"2024-11-05\"")
+
+        // notification -> no output
+        let notif_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert notif_r.is_none()
+
+        // ping
+        let ping_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}")
+        assert ping_r is .Some(s) && s.contains("\"id\":\"p1\"")
+
+        // tools/list
+        let list_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        assert list_r is .Some(s)
+            && s.contains("search_tapes")
+            && s.contains("list_tapes")
+            && s.contains("read_tape")
+            && s.contains("export_pdf")
+
+        // tools/call -> search_tapes
+        let search_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_tapes\",\"arguments\":{\"query\":\"Blood\",\"limit\":5}}}")
+        assert search_r is .Some(s) && s.contains("Demo Meeting.recap.md") && s.contains("\"isError\":false")
+
+        // tools/call -> list_tapes
+        let tapes_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_tapes\",\"arguments\":{\"limit\":5}}}")
+        assert tapes_r is .Some(s) && s.contains("Demo Meeting")
+
+        // tools/call -> read_tape
+        let read_r = handle_mcp_line(cfg, mut db, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"read_tape\",\"arguments\":{\"name\":\"Demo Meeting\"}}}")
+        assert read_r is .Some(s) && s.contains("Tested MCP server in Blood")
+
+        // tools/call -> export_pdf
+        let pdf_req = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"export_pdf\",\"arguments\":{\"input_path\":\"$rc_path\",\"output_path\":\"$out_pdf\"}}}"
+        let pdf_r = handle_mcp_line(cfg, mut db, pdf_req)
+        assert pdf_r is .Some(s) && s.contains("\"isError\":false")
+        let pdf_bytes = try { std.sys.Fs.read(out_pdf)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        let parsed = try { pdf.parse_doc(pdf_bytes)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        let chk = try { pdf.check_doc(pdf_bytes, mut parsed)? } catch { _ => { bsqlite.Database.close(move db); assert false; return } }
+        assert chk.pages >= 1
+
+        bsqlite.Database.close(move db)
+    }
+}
+
+test "audio MIME sniffing, WAV slicing, and single-alloc base64 STT payload" {
+    assert sniff_direct_audio_mime([79, 103, 103, 83, 0, 2, 0, 0, 0, 0, 0, 0]) == .Some("audio/ogg")
+    assert sniff_direct_audio_mime([0, 0, 0, 24, 102, 116, 121, 112, 77, 52, 65, 32]) == .Some("audio/mp4")
+    assert sniff_direct_audio_mime([73, 68, 51, 4, 0, 0, 0, 0, 0, 0, 0, 0]) == .Some("audio/mpeg")
+
+    let info = PcmWavInfo {
+        sample_rate: 16000,
+        channels: 1,
+        bits_per_sample: 16,
+        byte_rate: 32000,
+        block_align: 2,
+        data_offset: 44,
+        data_len: 6400,
+    }
+    let wav_b = std.bytes.Bytes.with_capacity(44 + 6400)
+    write_pcm_wav_header(mut wav_b, info, 6400)
+    for i in 0..6400 {
+        wav_b.push_byte((i % 127).to_u8())
+    }
+    let wav = std.bytes.Bytes.into_vec(move wav_b)
+    let parsed = parse_pcm_wav_header(wav)
+    assert parsed is .Some(h) && h.sample_rate == 16000 && h.data_len == 6400
+
+    let payload = build_pcm_slice_payload_bytes(wav, info, 0, 3200, "off")
+    let payload_str = std.text.from_utf8_lossy(payload)
+    assert payload_str.contains("audio/wav")
+    assert payload_str.contains("\"thinkingBudget\":0")
+
+    let paths = companion_paths("/tmp/Test Note.m4a")
+    assert paths == .Some(("Test Note", "/tmp/Test Note.transcript.txt", "/tmp/Test Note.recap.md", "/tmp/Test Note.pdf"))
+}
